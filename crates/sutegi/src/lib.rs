@@ -75,6 +75,8 @@ pub use sutegi_template as template;
 pub use sutegi_validate as validate;
 #[cfg(feature = "ws")]
 pub use sutegi_ws as ws;
+#[cfg(feature = "voice")]
+pub mod voice;
 
 /// The `#[derive(Model)]` and `#[derive(Validate)]` macros (require the
 /// `derive` feature; `Validate` additionally needs `validate`).

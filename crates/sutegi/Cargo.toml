@@ -67,6 +67,7 @@ auth-mail = ["auth", "mail", "sutegi-auth/mail"]          # verification-link + 
 storage = ["dep:sutegi-storage"]                          # file storage: local fs + S3 presigned URLs
 storage-db = ["storage", "orm", "sutegi-storage/db"]      # blobs in SQLite/Postgres over the Backend seam
 repl = ["dep:sutegi-repl"]                                # tinker-style REPL (data commands light up with `orm`)
+voice = []
 
 [package.metadata.docs.rs]
 all-features = true
