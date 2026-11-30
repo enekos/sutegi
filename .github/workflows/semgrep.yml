@@ -1,0 +1,35 @@
+name: Semgrep
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Semgrep (Rust)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Semgrep CE
+        run: pipx install semgrep==1.187.0
+
+      - name: Scan with the public Rust rules
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          baseline=()
+          # Scan the whole repo when introducing or updating this workflow.
+          if [[ -n "$PR_BASE_SHA" ]] && git diff --quiet "$PR_BASE_SHA" HEAD -- .github/workflows/semgrep.yml; then
+            baseline=(--baseline-commit "$PR_BASE_SHA")
+          fi
+          semgrep scan --config p/rust --metrics=off --timeout 60 "${baseline[@]}"
