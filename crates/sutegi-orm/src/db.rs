@@ -103,7 +103,7 @@ impl SqlitePool {
     }
 
     fn connect(&self) -> Result<Connection, String> {
-        let conn = match &self.source {
+        let mut conn = match &self.source {
             Source::Memory => Connection::open_in_memory().map_err(|e| e.to_string())?,
             Source::File(path) => {
                 let conn = Connection::open(path).map_err(|e| e.to_string())?;
@@ -119,7 +119,7 @@ impl SqlitePool {
         // re-prepares stale statements transparently.
         conn.set_prepared_statement_cache_capacity(64);
         if let Some(hook) = self.change_hook.lock().unwrap().clone() {
-            install_change_hook(&conn, hook);
+            install_change_hook(&mut conn, hook);
         }
         Ok(conn)
     }
@@ -129,8 +129,8 @@ impl SqlitePool {
     /// its next checkout (documented in [`crate::watch`]).
     fn set_change_hook(&self, hook: ChangeHook) {
         *self.change_hook.lock().unwrap() = Some(hook.clone());
-        let inner = self.state.0.lock().unwrap();
-        for conn in &inner.idle {
+        let mut inner = self.state.0.lock().unwrap();
+        for conn in &mut inner.idle {
             install_change_hook(conn, hook.clone());
         }
     }
@@ -199,7 +199,7 @@ impl SqlitePool {
 /// Wire rusqlite's `update_hook` to a [`ChangeHook`]: the callback fires
 /// synchronously inside every INSERT/UPDATE/DELETE on this connection with
 /// the table name — the watcher fans it out from there.
-fn install_change_hook(conn: &Connection, hook: ChangeHook) {
+fn install_change_hook(conn: &mut Connection, hook: ChangeHook) {
     let _ = conn.update_hook(Some(move |_action, _db: &str, table: &str, _rowid: i64| {
         hook(table)
     }));
@@ -327,7 +327,7 @@ impl Db {
 /// (the query builder emits stable SQL) skip the SQLite parse/plan step.
 fn query_conn(conn: &Connection, sql: &str, params: &[Value]) -> Result<Vec<Json>, String> {
     let mut stmt = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
-    let col_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let col_names: Vec<String> = stmt.column_names().map(str::to_string).collect();
     let bound: Vec<SqlValue> = params.iter().map(to_sql).collect();
     let rows = stmt
         .query_map(params_from_iter(bound), |row| {
