@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `sutegi-otel` and the `otel` feature add OpenTelemetry tracing on `std` only: W3C `traceparent` propagation, parent-based and ratio sampling, and batched OTLP/HTTP JSON export configured from the standard `OTEL_*` variables. Requests get server spans named by route, ORM statements get client spans, and queue jobs get producer and consumer spans that continue the dispatching request's trace. Log lines inside a sampled span carry `trace_id` and `span_id`. `/__traces` serves recent spans to agents behind the ops guard. [Tracing guide](docs/TRACING.md)
+- Templates: `{{ v | upper | lower | trim | url | default("…") }}` filter chains, `@if` comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) against paths or literals, 1-based `loop.iteration` next to `loop.index`, `{{- … -}}` / `{!!- … -!!}` whitespace trimming, and strict rendering (`render_strict`) that errors on a missing interpolation path instead of rendering it empty — the mode for tests, so a misspelled key fails loudly. Registry render errors now carry the template name.
 
 ## [0.16.0] - 2026-11-23
 

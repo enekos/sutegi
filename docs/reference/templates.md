@@ -4,7 +4,7 @@
 
 # Templates
 
-The `template` feature is a Blade-lite engine over `Json` contexts: `{{ escaped }}` and `{!! raw !!}` dot-path interpolation, `@if`/`@else`, `@foreach … as …` (with `loop.index`/`first`/`last`), and `@include` for partials.
+The `template` feature is a Blade-lite engine over `Json` contexts: `{{ escaped }}` and `{!! raw !!}` dot-path interpolation with `| upper`/`lower`/`trim`/`url`/`default("…")` filters, `@if`/`@else` over truthiness or comparisons (`@if(count > 0)`, `@if(plan == "pro")`), `@foreach … as …` (with `loop.index`/`iteration`/`first`/`last`), whitespace trimming with `{{- … -}}`, and `@include` for partials. Missing keys render empty by default; `render_strict` turns a missing interpolation into an error instead — the mode for tests.
 
 ```rust
 let mut views = Templates::new();
@@ -18,8 +18,12 @@ let html = views.render("list", &Json::obj(vec![
 ]))?;
 
 // {{ }} escapes, {!! !!} does not; dot paths reach into nested objects.
-// @if / @else, @foreach … as … (with loop.index / loop.first / loop.last),
-// @include for partials. Templates compile once to an AST and report
+// {{ name | upper }} — filters: upper, lower, trim, url, default("…").
+// @if / @else with truthiness or comparisons (@if(count > 0), @if(plan == "pro")),
+// @foreach … as … (with loop.index / loop.iteration / loop.first / loop.last),
+// @include for partials, {{- … -}} trims whitespace around a value.
+// Missing keys render empty — or use render_strict so a misspelled key is an
+// error instead of invisible. Templates compile once to an AST and report
 // line-numbered errors. The mail layer's themed HTML renders through this.
 ```
 

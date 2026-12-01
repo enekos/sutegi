@@ -1796,8 +1796,12 @@ let html = views.render("list", &Json::obj(vec![
 ]))?;
 
 // {{ }} escapes, {!! !!} does not; dot paths reach into nested objects.
-// @if / @else, @foreach … as … (with loop.index / loop.first / loop.last),
-// @include for partials. Templates compile once to an AST and report
+// {{ name | upper }} — filters: upper, lower, trim, url, default("…").
+// @if / @else with truthiness or comparisons (@if(count > 0), @if(plan == "pro")),
+// @foreach … as … (with loop.index / loop.iteration / loop.first / loop.last),
+// @include for partials, {{- … -}} trims whitespace around a value.
+// Missing keys render empty — or use render_strict so a misspelled key is an
+// error instead of invisible. Templates compile once to an AST and report
 // line-numbered errors. The mail layer's themed HTML renders through this.`;
 
   const cCollections = `use sutegi::collect;
@@ -3339,9 +3343,15 @@ let (result, records) = log::capture(|| svc(request));`;
           <h2 class="h2">Templates</h2>
           <p>
             The <code>template</code> feature is a Blade-lite engine over <code>Json</code> contexts:
-            <code>{'{{ escaped }}'}</code> and <code>{'{!! raw !!}'}</code> dot-path interpolation,
-            <code>@if</code>/<code>@else</code>, <code>@foreach &hellip; as &hellip;</code> (with
-            <code>loop.index</code>/<code>first</code>/<code>last</code>), and <code>@include</code> for partials.
+            <code>{'{{ escaped }}'}</code> and <code>{'{!! raw !!}'}</code> dot-path interpolation with
+            <code>| upper</code>/<code>lower</code>/<code>trim</code>/<code>url</code>/<code>default("…")</code>
+            filters, <code>@if</code>/<code>@else</code> over truthiness or comparisons
+            (<code>@if(count &gt; 0)</code>, <code>@if(plan == "pro")</code>),
+            <code>@foreach &hellip; as &hellip;</code> (with
+            <code>loop.index</code>/<code>iteration</code>/<code>first</code>/<code>last</code>), whitespace
+            trimming with <code>{'{{- … -}}'}</code>, and <code>@include</code> for partials. Missing keys
+            render empty by default; <code>render_strict</code> turns a missing interpolation into an error
+            instead — the mode for tests.
           </p>
           {@render code(cTemplates, 'templates')}
           <p>
