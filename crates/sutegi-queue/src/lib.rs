@@ -79,6 +79,9 @@ use sutegi_log::Value as LogValue;
 use sutegi_orm::Backend;
 use sutegi_orm::Value;
 
+#[cfg(feature = "otel")]
+mod otel;
+
 /// The store a queue runs on: any [`Backend`] that can cross threads.
 pub type Store = Arc<dyn Backend + Send + Sync>;
 
@@ -367,6 +370,8 @@ impl Queue {
     }
 
     fn enqueue(&self, d: &Dispatch) -> Result<i64, String> {
+        #[cfg(feature = "otel")]
+        let _span = otel::producer(&d.name, &d.on);
         let now = now_ms();
         let mut cols: Vec<(&str, Value)> = vec![
             ("queue", Value::Text(d.on.clone())),
@@ -471,6 +476,8 @@ impl Queue {
             ])
             .collect();
         let _scope = sutegi_log::scope(&fields);
+        #[cfg(feature = "otel")]
+        let span = otel::consumer(&job.name, queue, job.id, job.attempts, &inherited);
         let started = Instant::now();
         let result = match self.handlers.get(&job.name) {
             Some(handler) => {
@@ -496,6 +503,8 @@ impl Queue {
             None => Err(format!("no handler registered for job '{}'", job.name)),
         };
         let ms = started.elapsed().as_millis();
+        #[cfg(feature = "otel")]
+        otel::record_result(span.as_ref(), &result);
         match &result {
             Ok(()) => sutegi_log::debug!("queue", "job done", queue = queue, ms = ms),
             Err(e) if job.attempts >= job.max_attempts => sutegi_log::error!(

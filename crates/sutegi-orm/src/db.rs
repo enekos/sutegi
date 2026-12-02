@@ -518,17 +518,23 @@ fn introspect_sqlite(conn: &Connection) -> Result<Vec<TableSchema>, String> {
 
 impl Backend for Db {
     fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Json>, String> {
-        self.pool.with(|conn| query_conn(conn, sql, params))
+        crate::trace::statement("sqlite", sql, || {
+            self.pool.with(|conn| query_conn(conn, sql, params))
+        })
     }
 
     fn execute(&self, sql: &str, params: &[Value]) -> Result<usize, String> {
-        self.pool.with(|conn| execute_conn(conn, sql, params))
+        crate::trace::statement("sqlite", sql, || {
+            self.pool.with(|conn| execute_conn(conn, sql, params))
+        })
     }
 
     // SQLite uses the implicit rowid / `last_insert_rowid()`, so the named
     // primary key is not needed here.
     fn insert(&self, table: &str, cols: &[(&str, Value)], _pk: &str) -> Result<i64, String> {
-        self.pool.with(|conn| insert_conn(conn, table, cols))
+        crate::trace::write("sqlite", "INSERT", table, || {
+            self.pool.with(|conn| insert_conn(conn, table, cols))
+        })
     }
 
     fn upsert(
@@ -538,8 +544,10 @@ impl Backend for Db {
         conflict: &str,
         pk: &str,
     ) -> Result<i64, String> {
-        self.pool
-            .with(|conn| upsert_conn(conn, table, cols, conflict, pk))
+        crate::trace::write("sqlite", "UPSERT", table, || {
+            self.pool
+                .with(|conn| upsert_conn(conn, table, cols, conflict, pk))
+        })
     }
 
     fn migrate(&self, schema: &TableSchema) -> Result<(), String> {
@@ -612,8 +620,10 @@ pub struct Tx<'a> {
 
 impl Backend for Tx<'_> {
     fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Json>, String> {
-        let conn = self.conn.borrow();
-        query_conn(&conn, sql, params)
+        crate::trace::statement("sqlite", sql, || {
+            let conn = self.conn.borrow();
+            query_conn(&conn, sql, params)
+        })
     }
 
     /// Same store, same honesty — RETURNING works inside the transaction,
@@ -629,13 +639,17 @@ impl Backend for Tx<'_> {
     }
 
     fn execute(&self, sql: &str, params: &[Value]) -> Result<usize, String> {
-        let conn = self.conn.borrow();
-        execute_conn(&conn, sql, params)
+        crate::trace::statement("sqlite", sql, || {
+            let conn = self.conn.borrow();
+            execute_conn(&conn, sql, params)
+        })
     }
 
     fn insert(&self, table: &str, cols: &[(&str, Value)], _pk: &str) -> Result<i64, String> {
-        let conn = self.conn.borrow();
-        insert_conn(&conn, table, cols)
+        crate::trace::write("sqlite", "INSERT", table, || {
+            let conn = self.conn.borrow();
+            insert_conn(&conn, table, cols)
+        })
     }
 
     fn upsert(
@@ -645,8 +659,10 @@ impl Backend for Tx<'_> {
         conflict: &str,
         pk: &str,
     ) -> Result<i64, String> {
-        let conn = self.conn.borrow();
-        upsert_conn(&conn, table, cols, conflict, pk)
+        crate::trace::write("sqlite", "UPSERT", table, || {
+            let conn = self.conn.borrow();
+            upsert_conn(&conn, table, cols, conflict, pk)
+        })
     }
 
     fn migrate(&self, schema: &TableSchema) -> Result<(), String> {

@@ -345,20 +345,26 @@ impl Pg {
 
 impl Backend for Pg {
     fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Json>, String> {
-        let bound: Vec<PgValue> = params.iter().map(to_pg_value).collect();
-        self.pool.query(&to_pg_placeholders(sql), &bound)
+        crate::trace::statement("postgresql", sql, || {
+            let bound: Vec<PgValue> = params.iter().map(to_pg_value).collect();
+            self.pool.query(&to_pg_placeholders(sql), &bound)
+        })
     }
 
     fn execute(&self, sql: &str, params: &[Value]) -> Result<usize, String> {
-        let bound: Vec<PgValue> = params.iter().map(to_pg_value).collect();
-        self.pool
-            .execute(&to_pg_placeholders(sql), &bound)
-            .map(|n| n as usize)
+        crate::trace::statement("postgresql", sql, || {
+            let bound: Vec<PgValue> = params.iter().map(to_pg_value).collect();
+            self.pool
+                .execute(&to_pg_placeholders(sql), &bound)
+                .map(|n| n as usize)
+        })
     }
 
     fn insert(&self, table: &str, cols: &[(&str, Value)], pk: &str) -> Result<i64, String> {
-        let (sql, bound) = insert_sql(table, cols, pk)?;
-        Ok(pk_from_rows(&self.pool.query(&sql, &bound)?, pk))
+        crate::trace::write("postgresql", "INSERT", table, || {
+            let (sql, bound) = insert_sql(table, cols, pk)?;
+            Ok(pk_from_rows(&self.pool.query(&sql, &bound)?, pk))
+        })
     }
 
     fn upsert(
@@ -368,8 +374,10 @@ impl Backend for Pg {
         conflict: &str,
         pk: &str,
     ) -> Result<i64, String> {
-        let (sql, bound) = upsert_sql(table, cols, conflict, pk)?;
-        Ok(pk_from_rows(&self.pool.query(&sql, &bound)?, pk))
+        crate::trace::write("postgresql", "UPSERT", table, || {
+            let (sql, bound) = upsert_sql(table, cols, conflict, pk)?;
+            Ok(pk_from_rows(&self.pool.query(&sql, &bound)?, pk))
+        })
     }
 
     fn migrate(&self, schema: &TableSchema) -> Result<(), String> {
@@ -555,26 +563,32 @@ pub struct Tx<'a> {
 
 impl Backend for Tx<'_> {
     fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Json>, String> {
-        let bound: Vec<PgValue> = params.iter().map(to_pg_value).collect();
-        self.client
-            .borrow_mut()
-            .query(&to_pg_placeholders(sql), &bound)
+        crate::trace::statement("postgresql", sql, || {
+            let bound: Vec<PgValue> = params.iter().map(to_pg_value).collect();
+            self.client
+                .borrow_mut()
+                .query(&to_pg_placeholders(sql), &bound)
+        })
     }
 
     fn execute(&self, sql: &str, params: &[Value]) -> Result<usize, String> {
-        let bound: Vec<PgValue> = params.iter().map(to_pg_value).collect();
-        self.client
-            .borrow_mut()
-            .execute(&to_pg_placeholders(sql), &bound)
-            .map(|n| n as usize)
+        crate::trace::statement("postgresql", sql, || {
+            let bound: Vec<PgValue> = params.iter().map(to_pg_value).collect();
+            self.client
+                .borrow_mut()
+                .execute(&to_pg_placeholders(sql), &bound)
+                .map(|n| n as usize)
+        })
     }
 
     fn insert(&self, table: &str, cols: &[(&str, Value)], pk: &str) -> Result<i64, String> {
-        let (sql, bound) = insert_sql(table, cols, pk)?;
-        Ok(pk_from_rows(
-            &self.client.borrow_mut().query(&sql, &bound)?,
-            pk,
-        ))
+        crate::trace::write("postgresql", "INSERT", table, || {
+            let (sql, bound) = insert_sql(table, cols, pk)?;
+            Ok(pk_from_rows(
+                &self.client.borrow_mut().query(&sql, &bound)?,
+                pk,
+            ))
+        })
     }
 
     fn upsert(
@@ -584,11 +598,13 @@ impl Backend for Tx<'_> {
         conflict: &str,
         pk: &str,
     ) -> Result<i64, String> {
-        let (sql, bound) = upsert_sql(table, cols, conflict, pk)?;
-        Ok(pk_from_rows(
-            &self.client.borrow_mut().query(&sql, &bound)?,
-            pk,
-        ))
+        crate::trace::write("postgresql", "UPSERT", table, || {
+            let (sql, bound) = upsert_sql(table, cols, conflict, pk)?;
+            Ok(pk_from_rows(
+                &self.client.borrow_mut().query(&sql, &bound)?,
+                pk,
+            ))
+        })
     }
 
     fn migrate(&self, schema: &TableSchema) -> Result<(), String> {

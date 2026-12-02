@@ -124,6 +124,7 @@ what you use:
 | `postgres` |   | Postgres backend — the **multi-pod** runnable store (pure std) |
 | `queue`    |   | durable job queue (SQLite or Postgres) |
 | `graceful` |   | SIGTERM/SIGINT draining (libc) |
+| `otel`     |   | OpenTelemetry tracing: request, DB and job spans, OTLP/HTTP export, `/__traces` (pure std) — [guide](docs/TRACING.md) |
 | `hexagon`  |   | hexagonal/clean-architecture primitives |
 | `session`  |   | signed-cookie sessions (HMAC-SHA256) |
 | `auth`     |   | the user system: passwords, `Users`, login sessions, guards, API tokens |
