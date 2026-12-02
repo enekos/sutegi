@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `sutegi-otel` and the `otel` feature add OpenTelemetry tracing on `std` only: W3C `traceparent` propagation, parent-based and ratio sampling, and batched OTLP/HTTP JSON export configured from the standard `OTEL_*` variables. Requests get server spans named by route, ORM statements get client spans, and queue jobs get producer and consumer spans that continue the dispatching request's trace. Log lines inside a sampled span carry `trace_id` and `span_id`. `/__traces` serves recent spans to agents behind the ops guard. [Tracing guide](docs/TRACING.md)
+
 ## [0.16.0] - 2026-11-23
 
 ### Added

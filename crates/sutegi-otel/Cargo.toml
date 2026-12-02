@@ -1,0 +1,19 @@
+[package]
+name = "sutegi-otel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "OpenTelemetry tracing for Sutegi on std only: W3C trace context, sampling, and batched OTLP/HTTP JSON export."
+keywords = ["opentelemetry", "tracing", "otlp", "observability"]
+categories = ["development-tools::debugging", "web-programming"]
+
+[dependencies]
+sutegi-crypto = { path = "../sutegi-crypto", version = "0.16.0" }
+sutegi-json = { path = "../sutegi-json", version = "0.16.0" }
+sutegi-log = { path = "../sutegi-log", version = "0.16.0" }
+
+[lints]
+workspace = true

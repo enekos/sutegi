@@ -23,6 +23,8 @@
 
 mod backend;
 mod builder;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod trace;
 mod value;
 
 pub use backend::{

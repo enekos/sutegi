@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/sutegi-json",
     "crates/sutegi-log",
+    "crates/sutegi-otel",
     "crates/sutegi-http",
     "crates/sutegi-web",
     "crates/sutegi-orm",

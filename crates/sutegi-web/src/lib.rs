@@ -21,6 +21,8 @@ use sutegi_json::Json;
 mod access;
 mod download;
 mod files;
+#[cfg(feature = "otel")]
+mod otel;
 pub use access::{AccessLog, REQUEST_ID_HEADER};
 pub use download::download;
 mod respond;
@@ -426,6 +428,8 @@ pub struct App {
     after: Vec<AfterMiddleware>,
     access_log: Option<AccessLog>,
     limits: Limits,
+    #[cfg(feature = "otel")]
+    trust_traceparent: bool,
     #[cfg(feature = "ws")]
     ws_config: sutegi_ws::WsConfig,
     #[cfg(feature = "ws")]
@@ -503,6 +507,8 @@ impl App {
             after: Vec::new(),
             access_log: None,
             limits: Limits::default(),
+            #[cfg(feature = "otel")]
+            trust_traceparent: true,
             #[cfg(feature = "ws")]
             ws_config: sutegi_ws::WsConfig::default(),
             #[cfg(feature = "ws")]
@@ -554,6 +560,16 @@ impl App {
     }
 
     /// Set the worker thread count (default 8).
+    /// Whether a request's server span continues the caller's trace from an
+    /// inbound `traceparent` header (the default), or always starts a new
+    /// one. Turn it off on an edge facing untrusted clients, who could
+    /// otherwise pick trace ids and force sampling.
+    #[cfg(feature = "otel")]
+    pub fn trust_traceparent(mut self, trust: bool) -> App {
+        self.trust_traceparent = trust;
+        self
+    }
+
     pub fn workers(mut self, n: usize) -> App {
         self.workers = n;
         self
@@ -957,6 +973,8 @@ impl App {
                     ("health", Json::str("/__health")),
                     ("ready", Json::str("/__ready")),
                     ("metrics", Json::str("/__metrics")),
+                    #[cfg(feature = "otel")]
+                    ("traces", Json::str("/__traces")),
                 ]),
             ),
         ];
@@ -1028,10 +1046,14 @@ impl App {
         let listener_state = Arc::clone(&state);
         let metrics = Arc::new(Metrics::default());
         let workers = self.workers;
+        #[cfg(feature = "otel")]
+        let trust_traceparent = self.trust_traceparent;
 
         let streaming_routes = Arc::clone(&routes);
         let service = move |req: Request, mut body: Option<&mut RequestBody<'_>>| -> Response {
             metrics.in_flight.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "otel")]
+            let server_span = otel::server_span(&req, trust_traceparent);
             let flight = access_log.as_ref().as_ref().map(|log| log.begin(&req));
 
             // Inner closure so we can post-process (record metrics) on every path.
@@ -1106,6 +1128,8 @@ impl App {
                     "/__metrics" => {
                         let mut body = metrics.prometheus();
                         body.push_str(&access::log_metrics());
+                        #[cfg(feature = "otel")]
+                        body.push_str(&otel::metrics());
                         return Response::new(200)
                             .with_header("content-type", "text/plain; version=0.0.4")
                             .with_body(body.into_bytes());
@@ -1113,12 +1137,18 @@ impl App {
                     "/__logs" if logs_exposed => {
                         return json(200, &access::recent_logs(&req));
                     }
+                    #[cfg(feature = "otel")]
+                    "/__traces" if logs_exposed => {
+                        return json(200, &otel::recent_traces(&req));
+                    }
                     "/__introspect" => return json(200, &introspect),
                     _ => {}
                 }
 
                 // Route table (run group-scoped middleware before the handler).
                 if let Some((route, params)) = match_route(&routes, req.method, &segs) {
+                    #[cfg(feature = "otel")]
+                    otel::name_route(server_span.as_ref(), &req, &route.pattern);
                     for mw in &route.middleware {
                         if let Some(resp) = mw(&req) {
                             return resp;
@@ -1151,10 +1181,14 @@ impl App {
             };
             // After-middleware: transform the outgoing response (CORS, etc.).
             let resp = after.iter().fold(resp, |r, hook| hook(&req, r));
+            #[cfg(feature = "otel")]
+            otel::record_status(server_span.as_ref(), resp.status);
             let resp = match (flight, access_log.as_ref()) {
                 (Some(flight), Some(log)) => log.finish(flight, &req, resp),
                 _ => resp,
             };
+            #[cfg(feature = "otel")]
+            drop(server_span);
 
             metrics.record(resp.status);
             metrics.in_flight.fetch_sub(1, Ordering::Relaxed);

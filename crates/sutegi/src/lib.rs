@@ -26,6 +26,7 @@
 //! | `channels` | sutegi-channels (+ ws/pubsub) | Phoenix-style channels: `App::channels` + `/__channels` manifest |
 //! | `presence` | + sutegi-channels/presence | who's-online per topic, cross-pod, heartbeat-expired |
 //! | `graceful` | libc            | SIGTERM/SIGINT draining for pods |
+//! | `otel`     | sutegi-otel (pure std) | OpenTelemetry tracing: request, DB and job spans, W3C `traceparent`, OTLP/HTTP export, `/__traces` |
 //!
 //! The agent tool surface (`App::tool`/`stream_tool`, `schema` helpers,
 //! `ToolCtx`, `/__tools`) is part of always-on core — no feature needed.
@@ -59,6 +60,8 @@ pub use sutegi_hexagon as hexagon;
 pub use sutegi_mail as mail;
 #[cfg(feature = "orm")]
 pub use sutegi_orm as orm;
+#[cfg(feature = "otel")]
+pub use sutegi_otel as otel;
 #[cfg(feature = "pubsub")]
 pub use sutegi_pubsub as pubsub;
 #[cfg(feature = "queue")]
