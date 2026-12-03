@@ -1786,8 +1786,14 @@ projections.register("account_balances", |e, tx| {
 let _workers = std::sync::Arc::new(projections).start();`;
 
   const cTemplates = `let mut views = Templates::new();
-views.add("row", "<li>{{ item.name }}@if(item.admin) *@endif</li>")?;
-views.add("list", "<ul>@foreach(users as item)@include(row)@endforeach</ul>")?;
+views.add("layout", "<title>@yield(title, \"App\")</title><main>@yield(content)</main>")?;
+views.add("row", "<li>{{ item.name }}@if(item.admin && !item.locked) *@endif</li>")?;
+views.add("list", r#"@extends(layout)
+@section(title, "Users")
+@section(content)
+  <ul>@forelse(users as item)@include(row)@empty<li>Nobody yet</li>@endforelse</ul>
+@endsection"#)?;
+views.check()?; // every @include / @extends resolves, no layout cycles
 
 let html = views.render("list", &Json::obj(vec![
     ("users", Json::arr(vec![
@@ -1795,14 +1801,15 @@ let html = views.render("list", &Json::obj(vec![
     ])),
 ]))?;
 
-// {{ }} escapes, {!! !!} does not; dot paths reach into nested objects.
-// {{ name | upper }} — filters: upper, lower, trim, url, default("…").
-// @if / @else with truthiness or comparisons (@if(count > 0), @if(plan == "pro")),
-// @foreach … as … (with loop.index / loop.iteration / loop.first / loop.last),
-// @include for partials, {{- … -}} trims whitespace around a value.
+// {{ }} escapes, {!! !!} does not; dot paths reach into objects (users.0.name).
+// Filters: upper, lower, trim, capitalize, url, length, join(", "), json, default("…").
+// @if / @elseif / @else / @unless over truthiness, comparisons, !, && and ||.
+// @foreach(items as item) or (items as key => item), objects included;
+// @forelse … @empty; loop.index / iteration / count / remaining / first / last /
+// even / odd / depth. @extends + @section / @yield / @parent for layouts,
+// @include for partials, {{-- comments --}}, {{- … -}} trims whitespace.
 // Missing keys render empty — or use render_strict so a misspelled key is an
-// error instead of invisible. Templates compile once to an AST and report
-// line-numbered errors. The mail layer's themed HTML renders through this.`;
+// error instead of invisible. Errors carry the template name and line.`;
 
   const cCollections = `use sutegi::collect;
 
@@ -3344,18 +3351,23 @@ let (result, records) = log::capture(|| svc(request));`;
           <p>
             The <code>template</code> feature is a Blade-lite engine over <code>Json</code> contexts:
             <code>{'{{ escaped }}'}</code> and <code>{'{!! raw !!}'}</code> dot-path interpolation with
-            <code>| upper</code>/<code>lower</code>/<code>trim</code>/<code>url</code>/<code>default("…")</code>
-            filters, <code>@if</code>/<code>@else</code> over truthiness or comparisons
-            (<code>@if(count &gt; 0)</code>, <code>@if(plan == "pro")</code>),
-            <code>@foreach &hellip; as &hellip;</code> (with
-            <code>loop.index</code>/<code>iteration</code>/<code>first</code>/<code>last</code>), whitespace
-            trimming with <code>{'{{- … -}}'}</code>, and <code>@include</code> for partials. Missing keys
-            render empty by default; <code>render_strict</code> turns a missing interpolation into an error
-            instead — the mode for tests.
+            <code>| upper</code>/<code>lower</code>/<code>trim</code>/<code>capitalize</code>/<code>url</code>/<code>length</code>/<code>join</code>/<code>json</code>/<code>default("…")</code>
+            filters; <code>@if</code>/<code>@elseif</code>/<code>@else</code> and <code>@unless</code> over
+            truthiness, comparisons and <code>!</code>/<code>&amp;&amp;</code>/<code>||</code>
+            (<code>@if(count &gt; 0 &amp;&amp; plan == "pro")</code>); <code>@foreach</code> over arrays and
+            objects, with an optional key (<code>items as key =&gt; item</code>) and a <code>loop</code>
+            variable; <code>@forelse</code>/<code>@empty</code>; <code>@include</code> for partials; and
+            layouts with <code>@extends</code>, <code>@section</code>, <code>@yield</code> and
+            <code>@parent</code>. Missing keys render empty by default; <code>render_strict</code> turns a
+            missing value or an unfilled <code>@yield</code> into an error instead — the mode for tests.
+            <code>Templates::check</code> verifies at startup that every <code>@include</code> and
+            <code>@extends</code> resolves.
           </p>
           {@render code(cTemplates, 'templates')}
           <p>
-            Templates compile once to an AST and report line-numbered errors. It also powers the themed HTML in the
+            Templates compile once and render by reference into the context, so a large context is not copied.
+            Errors are a <code>TemplateError</code> naming the template and line where the failure happened. It
+            also powers the themed HTML in the
             <a href="#/docs/mail" class="lnk">mail layer</a>.
           </p>
         </article>

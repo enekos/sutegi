@@ -25,7 +25,7 @@ fn compile_arbitrary_source_never_panics() {
     for _ in 0..40_000 {
         let len = (splitmix(&mut seed) as usize) % 80;
         // Bias toward directive syntax so the parser reaches real states.
-        let alphabet = b"@if()els endforeach{{ }}!!includ.abc0123 \n\t";
+        let alphabet = b"@if()els endforeach{{ }}!!includ.abc0123 \n\t&|=<>-\"yxtsp";
         let src: String = (0..len)
             .map(|_| alphabet[(splitmix(&mut seed) as usize) % alphabet.len()] as char)
             .collect();
@@ -44,7 +44,7 @@ fn deep_nesting_is_rejected_not_overflowed() {
     // could abort the process with a stack overflow.
     let deep_if = format!("{}x{}", "@if(a)".repeat(5_000), "@endif".repeat(5_000));
     let err = match Template::compile(&deep_if) {
-        Err(e) => e,
+        Err(e) => e.to_string(),
         Ok(_) => panic!("expected a nesting error"),
     };
     assert!(
@@ -72,7 +72,7 @@ fn include_cycles_terminate() {
     // not recurse forever.
     let mut reg = Templates::new();
     reg.add("a", "x@include(a)").unwrap();
-    let err = reg.render("a", &Json::Null).unwrap_err();
+    let err = reg.render("a", &Json::Null).unwrap_err().to_string();
     assert!(
         err.contains("depth") || err.contains("include"),
         "got: {err}"
@@ -83,4 +83,96 @@ fn include_cycles_terminate() {
     reg.add("a", "@include(b)").unwrap();
     reg.add("b", "@include(a)").unwrap();
     assert!(reg.render("a", &Json::Null).is_err());
+}
+
+#[test]
+fn directive_soup_never_panics() {
+    // Whole tokens rather than characters, so generated sources reach the
+    // layout, loop and condition states, plus multibyte text in every slot.
+    let pieces = [
+        "@if(",
+        "@elseif(",
+        "@else",
+        "@endif",
+        "@unless(",
+        "@endunless",
+        "@foreach(",
+        "@forelse(",
+        "@empty",
+        "@endforelse",
+        "@endforeach",
+        "@include(",
+        "@extends(",
+        "@section(",
+        "@endsection",
+        "@yield(",
+        "@parent",
+        "{{",
+        "}}",
+        "{!!",
+        "!!}",
+        "{{--",
+        "--}}",
+        "-",
+        "(",
+        ")",
+        "\"",
+        "'",
+        " as ",
+        " => ",
+        "&&",
+        "||",
+        "!",
+        "==",
+        ">=",
+        "<",
+        ".",
+        ",",
+        "|",
+        "x",
+        "items",
+        "loop.index",
+        "ñ",
+        "🚀",
+        "0",
+        "a",
+        "l",
+        "upper",
+        "default(",
+        "join",
+        "length",
+        " ",
+        "\n",
+        "@",
+    ];
+    let ctx = Json::obj(vec![
+        ("x", Json::str("ñ")),
+        (
+            "items",
+            Json::arr(vec![Json::obj(vec![("a", Json::int(1))]), Json::Null]),
+        ),
+        (
+            "a",
+            Json::obj(vec![("x", Json::arr(vec![Json::Bool(true)]))]),
+        ),
+    ]);
+    let mut seed = 0x5EC7_1045_0000_0001u64;
+    for _ in 0..20_000 {
+        let len = (splitmix(&mut seed) as usize) % 24;
+        let src: String = (0..len)
+            .map(|_| pieces[(splitmix(&mut seed) as usize) % pieces.len()])
+            .collect();
+        if let Ok(t) = Template::compile(&src) {
+            let _ = t.render(&ctx);
+            let _ = t.render_strict(&ctx);
+        }
+        let mut reg = Templates::new();
+        reg.add("l", "<@yield(a)|@yield(x, \"d\")>").unwrap();
+        reg.add("a", "@include(x)").unwrap();
+        if reg.add("x", &src).is_ok() {
+            let _ = reg.check();
+            let _ = reg.render("x", &ctx);
+            let _ = reg.render_strict("a", &ctx);
+        }
+    }
 }

@@ -4,12 +4,18 @@
 
 # Templates
 
-The `template` feature is a Blade-lite engine over `Json` contexts: `{{ escaped }}` and `{!! raw !!}` dot-path interpolation with `| upper`/`lower`/`trim`/`url`/`default("…")` filters, `@if`/`@else` over truthiness or comparisons (`@if(count > 0)`, `@if(plan == "pro")`), `@foreach … as …` (with `loop.index`/`iteration`/`first`/`last`), whitespace trimming with `{{- … -}}`, and `@include` for partials. Missing keys render empty by default; `render_strict` turns a missing interpolation into an error instead — the mode for tests.
+The `template` feature is a Blade-lite engine over `Json` contexts: `{{ escaped }}` and `{!! raw !!}` dot-path interpolation with `| upper`/`lower`/`trim`/`capitalize`/`url`/`length`/`join`/`json`/`default("…")` filters; `@if`/`@elseif`/`@else` and `@unless` over truthiness, comparisons and `!`/`&&`/`||` (`@if(count > 0 && plan == "pro")`); `@foreach` over arrays and objects, with an optional key (`items as key => item`) and a `loop` variable; `@forelse`/`@empty`; `@include` for partials; and layouts with `@extends`, `@section`, `@yield` and `@parent`. Missing keys render empty by default; `render_strict` turns a missing value or an unfilled `@yield` into an error instead — the mode for tests. `Templates::check` verifies at startup that every `@include` and `@extends` resolves.
 
 ```rust
 let mut views = Templates::new();
-views.add("row", "<li>{{ item.name }}@if(item.admin) *@endif</li>")?;
-views.add("list", "<ul>@foreach(users as item)@include(row)@endforeach</ul>")?;
+views.add("layout", "<title>@yield(title, "App")</title><main>@yield(content)</main>")?;
+views.add("row", "<li>{{ item.name }}@if(item.admin && !item.locked) *@endif</li>")?;
+views.add("list", r#"@extends(layout)
+@section(title, "Users")
+@section(content)
+  <ul>@forelse(users as item)@include(row)@empty<li>Nobody yet</li>@endforelse</ul>
+@endsection"#)?;
+views.check()?; // every @include / @extends resolves, no layout cycles
 
 let html = views.render("list", &Json::obj(vec![
     ("users", Json::arr(vec![
@@ -17,17 +23,18 @@ let html = views.render("list", &Json::obj(vec![
     ])),
 ]))?;
 
-// {{ }} escapes, {!! !!} does not; dot paths reach into nested objects.
-// {{ name | upper }} — filters: upper, lower, trim, url, default("…").
-// @if / @else with truthiness or comparisons (@if(count > 0), @if(plan == "pro")),
-// @foreach … as … (with loop.index / loop.iteration / loop.first / loop.last),
-// @include for partials, {{- … -}} trims whitespace around a value.
+// {{ }} escapes, {!! !!} does not; dot paths reach into objects (users.0.name).
+// Filters: upper, lower, trim, capitalize, url, length, join(", "), json, default("…").
+// @if / @elseif / @else / @unless over truthiness, comparisons, !, && and ||.
+// @foreach(items as item) or (items as key => item), objects included;
+// @forelse … @empty; loop.index / iteration / count / remaining / first / last /
+// even / odd / depth. @extends + @section / @yield / @parent for layouts,
+// @include for partials, {{-- comments --}}, {{- … -}} trims whitespace.
 // Missing keys render empty — or use render_strict so a misspelled key is an
-// error instead of invisible. Templates compile once to an AST and report
-// line-numbered errors. The mail layer's themed HTML renders through this.
+// error instead of invisible. Errors carry the template name and line.
 ```
 
-Templates compile once to an AST and report line-numbered errors. It also powers the themed HTML in the [mail layer](mail.md).
+Templates compile once and render by reference into the context, so a large context is not copied. Errors are a `TemplateError` naming the template and line where the failure happened. It also powers the themed HTML in the [mail layer](mail.md).
 
 ---
 

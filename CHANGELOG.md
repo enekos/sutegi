@@ -10,7 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `sutegi-otel` and the `otel` feature add OpenTelemetry tracing on `std` only: W3C `traceparent` propagation, parent-based and ratio sampling, and batched OTLP/HTTP JSON export configured from the standard `OTEL_*` variables. Requests get server spans named by route, ORM statements get client spans, and queue jobs get producer and consumer spans that continue the dispatching request's trace. Log lines inside a sampled span carry `trace_id` and `span_id`. `/__traces` serves recent spans to agents behind the ops guard. [Tracing guide](docs/TRACING.md)
-- Templates: `{{ v | upper | lower | trim | url | default("…") }}` filter chains, `@if` comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) against paths or literals, 1-based `loop.iteration` next to `loop.index`, `{{- … -}}` / `{!!- … -!!}` whitespace trimming, and strict rendering (`render_strict`) that errors on a missing interpolation path instead of rendering it empty — the mode for tests, so a misspelled key fails loudly. Registry render errors now carry the template name.
+- Templates: layouts. `@extends(layout)` renders a layout with the template's `@section(name) … @endsection` blocks (or inline `@section(name, "value")`) in its `@yield(name, "default")` slots. Layouts nest, `@parent` renders the overridden section, partials inside a layout can `@yield`, and an `@include`d template can extend its own layout. [Templates](docs/reference/templates.md)
+- Templates: `@elseif`, `@unless … @endunless`, `@forelse … @empty … @endforelse`, and conditions combining `!`, `&&`, `||` and parentheses with comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) against paths or literals. `@foreach` iterates objects and binds keys with `items as key => item`; `loop` adds `count`, `remaining`, `even`, `odd` and `depth` to `index`, `iteration`, `first` and `last`. Paths index arrays (`users.0.name`).
+- Templates: filters `upper`, `lower`, `trim`, `capitalize`, `url`, `length`, `join(", ")`, `json` and `default("…")`; `{{- … -}}` / `{!!- … -!!}` whitespace trimming; `{{-- comments --}}`.
+- Templates: `render_strict` errors on a missing interpolation or comparison path and on a `@yield` with neither a section nor a default — the mode for tests. `Templates::check` verifies that every `@include` and `@extends` names a registered template and that no layout chain loops, so a typo fails at startup. `Templates::names` lists the registry.
+
+### Changed
+
+- Templates: compile, check and render return `TemplateError` instead of `String`. It carries the template name and line of the innermost failure, implements `std::error::Error`, and converts into `String`, so `?` in functions returning `Result<_, String>` keeps compiling. Code that matched on the error string needs `.to_string()`.
+- Templates: rendering borrows from the context instead of cloning each looked-up value — about 9× faster on a 2,000-row page — and compiling is linear in the source length (an 8,000-line template compiled in 452 ms, now 2 ms).
+
+### Fixed
+
+- Templates: a non-ASCII character outside quotes in an `@if` condition (`@if(ñ > 1)`) panicked at compile time.
 
 ## [0.16.0] - 2026-11-23
 
