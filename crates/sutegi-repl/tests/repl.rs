@@ -222,7 +222,7 @@ fn remote_repl_drives_a_live_server() {
         thread::sleep(Duration::from_millis(10));
     }
 
-    let repl = Repl::connect(addr);
+    let repl = Repl::connect(addr).unwrap();
     assert!(
         repl.eval("introspect")
             .contains("\"framework\": \"sutegi\"")
@@ -242,6 +242,6 @@ fn remote_repl_drives_a_live_server() {
     // Remote REPLs have no backend: data commands explain themselves.
     assert!(repl.eval("sql select 1").contains("no database attached"));
     // And a dead server reports usefully instead of panicking.
-    let dead = Repl::connect("127.0.0.1:1");
+    let dead = Repl::connect("127.0.0.1:1").unwrap();
     assert!(dead.eval("introspect").contains("request failed"));
 }

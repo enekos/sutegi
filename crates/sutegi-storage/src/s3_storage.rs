@@ -23,11 +23,16 @@
 //!
 //! **Security posture**, beyond the transport's own:
 //! - Every request is SigV4-signed with the **real payload hash** — not
-//!   `UNSIGNED-PAYLOAD` — so an altered body is refused by the store.
-//! - Downloads and uploads are **verified against the `ETag`** when the store
-//!   reports a plain MD5 one (single-part, no SSE-C/KMS): end-to-end integrity
-//!   on top of the transport's. Multipart/encrypted ETags are skipped, not
-//!   faked. Opt out with [`verify_etag`](S3Storage::verify_etag).
+//!   `UNSIGNED-PAYLOAD` — so an altered upload is refused by the store.
+//! - Uploads also carry a signed `x-amz-checksum-sha256`: stores that support
+//!   flexible checksums (AWS, R2, MinIO) verify it, **store it**, and refuse a
+//!   mismatch themselves — whatever the bucket's encryption.
+//! - Downloads ask for that checksum back (`x-amz-checksum-mode: ENABLED`) and
+//!   verify the bytes against it. Without one, they fall back to the `ETag`
+//!   only when the response proves it is an MD5 of the object: 32 hex digits
+//!   and no SSE-KMS / DSSE-KMS / SSE-C header (those ETags look identical but
+//!   are not digests). Multipart and encrypted objects are skipped, not faked.
+//!   Opt out with [`verify_integrity`](S3Storage::verify_integrity).
 //! - Keys go through [`validate_key`], so a traversal-shaped key is rejected
 //!   before it can be signed.
 //! - [`list`](Storage::list) is bounded by
@@ -37,7 +42,7 @@
 use crate::s3::{civil_from_days, days_from_civil, encode_query, now_secs};
 use crate::transport::{HttpRequest, HttpResponse, HttpTransport};
 use crate::{ObjectMeta, S3Store, Storage, content_type_of, validate_key};
-use sutegi_crypto::{hex, md5};
+use sutegi_crypto::{base64_encode, hex, md5, sha256};
 
 /// Objects requested per `ListObjectsV2` page (the S3 maximum).
 const PAGE_SIZE: usize = 1000;
@@ -50,7 +55,7 @@ const PAGE_SIZE: usize = 1000;
 pub struct S3Storage<T: HttpTransport> {
     s3: S3Store,
     transport: T,
-    verify_etag: bool,
+    verify_integrity: bool,
     max_list_keys: usize,
 }
 
@@ -60,16 +65,18 @@ impl<T: HttpTransport> S3Storage<T> {
         S3Storage {
             s3,
             transport,
-            verify_etag: true,
+            verify_integrity: true,
             max_list_keys: 100_000,
         }
     }
 
-    /// Turn MD5 `ETag` verification on uploads and downloads off. On by
-    /// default; the only reason to disable it is a store that reports
-    /// non-MD5 ETags it does not label as such.
-    pub fn verify_etag(mut self, on: bool) -> S3Storage<T> {
-        self.verify_etag = on;
+    /// Turn download verification (stored SHA-256 checksum, else a provably
+    /// MD5 `ETag`) off. On by default; the only reason to disable it is a
+    /// store that reports non-MD5 ETags without labelling them as encrypted.
+    /// Uploads stay verified by the store regardless — the signed payload
+    /// hash and checksum are part of the request.
+    pub fn verify_integrity(mut self, on: bool) -> S3Storage<T> {
+        self.verify_integrity = on;
         self
     }
 
@@ -124,22 +131,44 @@ impl<T: HttpTransport> S3Storage<T> {
         self.request(method, &self.s3.object_path(key), "", extra, body)
     }
 
-    /// The store's MD5 `ETag` for a body we know, when it is comparable.
-    /// `None` means "the store did not give us something to check against".
-    fn etag_mismatch(&self, resp: &HttpResponse, body: &[u8]) -> Option<String> {
-        if !self.verify_etag {
+    /// Check a downloaded body against what the store vouches for. `None`
+    /// means "verified", or "the store gave us nothing comparable".
+    fn integrity_error(&self, resp: &HttpResponse) -> Option<String> {
+        if !self.verify_integrity {
             return None;
         }
-        let etag = resp.header("etag")?.trim_matches('"');
-        // Multipart (`…-3`) and SSE-C/KMS ETags are not MD5 of the object.
-        let comparable = etag.len() == 32 && etag.bytes().all(|b| b.is_ascii_hexdigit());
-        if !comparable {
-            return None;
+        // A full-object SHA-256 stored at upload. Composite (multipart)
+        // checksums carry a `-<parts>` suffix and hash the part hashes.
+        if let Some(stored) = resp.header("x-amz-checksum-sha256").map(str::trim)
+            && !stored.contains('-')
+        {
+            let ours = base64_encode(&sha256(&resp.body));
+            return (ours != stored)
+                .then(|| format!("checksum mismatch: store says {stored}, body hashes to {ours}"));
         }
-        let ours = hex(&md5(body));
+        let etag = md5_etag(resp)?;
+        let ours = hex(&md5(&resp.body));
         (!ours.eq_ignore_ascii_case(etag))
             .then(|| format!("etag mismatch: store says {etag}, body hashes to {ours}"))
     }
+}
+
+/// The response's `ETag`, only when the response proves it is the MD5 of the
+/// object: 32 hex digits (not multipart's `…-3`) and no SSE-KMS, DSSE-KMS or
+/// SSE-C header — under those, the ETag has the same shape but is not a
+/// digest of the plaintext. SSE-S3 (`AES256`) ETags are MD5s.
+fn md5_etag(resp: &HttpResponse) -> Option<&str> {
+    let kms = resp
+        .header("x-amz-server-side-encryption")
+        .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("aws:kms"));
+    let sse_c = resp
+        .header("x-amz-server-side-encryption-customer-algorithm")
+        .is_some();
+    if kms || sse_c {
+        return None;
+    }
+    let etag = resp.header("etag")?.trim().trim_matches('"');
+    (etag.len() == 32 && etag.bytes().all(|b| b.is_ascii_hexdigit())).then_some(etag)
 }
 
 impl<T: HttpTransport> Storage for S3Storage<T> {
@@ -149,25 +178,37 @@ impl<T: HttpTransport> Storage for S3Storage<T> {
         } else {
             content_type
         };
+        // Integrity is the store's to enforce on upload: the signed payload
+        // hash (every SigV4 store checks it) and the checksum (flexible-
+        // checksum stores check and keep it, for `get` to verify against). No
+        // response-side ETag guess is needed — or safe, under SSE-KMS.
         let resp = self.object(
             "PUT",
             key,
-            &[("content-type".to_string(), ct.to_string())],
+            &[
+                ("content-type".to_string(), ct.to_string()),
+                (
+                    "x-amz-checksum-sha256".to_string(),
+                    base64_encode(&sha256(bytes)),
+                ),
+            ],
             bytes,
         )?;
         if !matches!(resp.status, 200 | 201 | 204) {
             return Err(s3_error("put", key, &resp));
         }
-        match self.etag_mismatch(&resp, bytes) {
-            Some(e) => Err(format!("put {key}: {e}")),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
-        let resp = self.object("GET", key, &[], b"")?;
+        let resp = self.object(
+            "GET",
+            key,
+            &[("x-amz-checksum-mode".to_string(), "ENABLED".to_string())],
+            b"",
+        )?;
         match resp.status {
-            200 => match self.etag_mismatch(&resp, &resp.body) {
+            200 => match self.integrity_error(&resp) {
                 Some(e) => Err(format!("get {key}: {e}")),
                 None => Ok(Some(resp.body)),
             },
@@ -252,7 +293,7 @@ impl<T: HttpTransport> Storage for S3Storage<T> {
             let xml = String::from_utf8_lossy(&resp.body);
 
             for entry in contents_blocks(&xml) {
-                let Some(key) = tag(entry, "Key").map(|k| percent_decode(&xml_unescape(k))) else {
+                let Some(key) = tag(entry, "Key").map(|k| form_decode(&xml_unescape(k))) else {
                     continue;
                 };
                 if validate_key(&key).is_err() {
@@ -337,28 +378,42 @@ fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// Decode `%XX` escapes; a malformed escape is kept verbatim.
-fn percent_decode(s: &str) -> String {
-    if !s.contains('%') {
+/// Decode a listing field under `encoding-type=url`, which S3 form-encodes:
+/// `+` is a space (a literal plus arrives as `%2B`), `%XX` is a byte. A
+/// malformed escape is kept verbatim.
+fn form_decode(s: &str) -> String {
+    if !s.contains(['%', '+']) {
         return s.to_string();
     }
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            let hi = (b[i + 1] as char).to_digit(16);
-            let lo = (b[i + 2] as char).to_digit(16);
-            if let (Some(hi), Some(lo)) = (hi, lo) {
-                out.push((hi * 16 + lo) as u8);
-                i += 3;
-                continue;
-            }
+    let mut out = Vec::with_capacity(s.len());
+    let mut rest = s.as_bytes();
+    while let Some((&b, tail)) = rest.split_first() {
+        rest = tail;
+        match b {
+            b'+' => out.push(b' '),
+            b'%' => match tail {
+                [hi, lo, after @ ..] => match (hex_val(*hi), hex_val(*lo)) {
+                    (Some(hi), Some(lo)) => {
+                        out.push(hi << 4 | lo);
+                        rest = after;
+                    }
+                    _ => out.push(b'%'),
+                },
+                _ => out.push(b'%'),
+            },
+            other => out.push(other),
         }
-        out.push(b[i]);
-        i += 1;
     }
     String::from_utf8_lossy_owned(out)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// `Fri, 24 May 2013 00:00:00 GMT` (RFC 7231 IMF-fixdate) → unix seconds.
@@ -543,8 +598,68 @@ mod tests {
         let s = store(vec![Fake::ok(200, &[("etag", "\"abc-3\"")], b"tampered")]);
         assert_eq!(s.get("k.bin").unwrap().unwrap(), b"tampered");
         // And the check can be turned off wholesale.
-        let s = store(vec![Fake::ok(200, &[("etag", &etag)], b"tampered")]).verify_etag(false);
+        let s = store(vec![Fake::ok(200, &[("etag", &etag)], b"tampered")]).verify_integrity(false);
         assert_eq!(s.get("k.bin").unwrap().unwrap(), b"tampered");
+    }
+
+    #[test]
+    fn kms_and_sse_c_etags_are_not_compared() {
+        // 32 hex digits, but not the MD5 of anything we sent: SSE-KMS and SSE-C
+        // ETags look exactly like plain ones. The encryption header is what
+        // says they are not comparable.
+        let opaque = "\"0123456789abcdef0123456789abcdef\"";
+        for sse in [
+            ("x-amz-server-side-encryption", "aws:kms"),
+            ("x-amz-server-side-encryption", "aws:kms:dsse"),
+            ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+        ] {
+            let s = store(vec![
+                Fake::ok(200, &[("etag", opaque), sse], b""),
+                Fake::ok(200, &[("etag", opaque), sse], b"bytes"),
+            ]);
+            s.put("k.bin", b"bytes", "application/octet-stream")
+                .unwrap_or_else(|e| panic!("{sse:?}: {e}"));
+            assert_eq!(s.get("k.bin").unwrap().unwrap(), b"bytes", "{sse:?}");
+        }
+        // SSE-S3 (AES256) ETags *are* MD5s, so they are still checked.
+        let s = store(vec![Fake::ok(
+            200,
+            &[("etag", opaque), ("x-amz-server-side-encryption", "AES256")],
+            b"bytes",
+        )]);
+        assert!(s.get("k.bin").unwrap_err().contains("etag mismatch"));
+    }
+
+    #[test]
+    fn put_asks_the_store_to_verify_a_sha256_checksum() {
+        let s = store(vec![Fake::ok(200, &[], b"")]);
+        s.put("a.txt", b"hello", "text/plain").unwrap();
+        let seen = s.transport().seen.lock().unwrap();
+        assert_eq!(
+            seen[0].header("x-amz-checksum-sha256"),
+            sutegi_crypto::base64_encode(&sutegi_crypto::sha256(b"hello"))
+        );
+        assert!(
+            seen[0]
+                .header("authorization")
+                .contains("x-amz-checksum-sha256"),
+            "the checksum header is signed"
+        );
+    }
+
+    #[test]
+    fn get_verifies_the_stored_sha256_checksum() {
+        let good = sutegi_crypto::base64_encode(&sutegi_crypto::sha256(b"bytes"));
+        let kms = ("x-amz-server-side-encryption", "aws:kms");
+        let s = store(vec![
+            Fake::ok(200, &[("x-amz-checksum-sha256", &good), kms], b"bytes"),
+            Fake::ok(200, &[("x-amz-checksum-sha256", &good), kms], b"tampered"),
+        ]);
+        assert_eq!(s.get("k.bin").unwrap().unwrap(), b"bytes");
+        let err = s.get("k.bin").unwrap_err();
+        assert!(err.contains("checksum mismatch"), "{err}");
+        let seen = s.transport().seen.lock().unwrap();
+        assert_eq!(seen[0].header("x-amz-checksum-mode"), "ENABLED");
     }
 
     #[test]
@@ -649,6 +764,27 @@ mod tests {
                 .url
                 .contains("?continuation-token=tok%2F2%2Bx&encoding-type=url")
         );
+    }
+
+    #[test]
+    fn list_decodes_plus_as_space_like_aws_encodes_it() {
+        // `encoding-type=url` on AWS form-encodes: space is `+`, a literal
+        // plus is `%2B`.
+        let s = store(vec![page(
+            &[
+                ("logs/a+b.txt", 1),
+                ("logs/c%2Bd.txt", 2),
+                ("logs/e%20f.txt", 3),
+            ],
+            None,
+        )]);
+        let keys: Vec<String> = s
+            .list("logs/")
+            .unwrap()
+            .into_iter()
+            .map(|o| o.key)
+            .collect();
+        assert_eq!(keys, ["logs/a b.txt", "logs/c+d.txt", "logs/e f.txt"]);
     }
 
     #[test]
@@ -775,10 +911,12 @@ mod tests {
     fn xml_and_percent_helpers() {
         assert_eq!(xml_unescape("a &amp;lt; b"), "a &lt; b");
         assert_eq!(xml_unescape("&lt;k&gt;&quot;x&quot;&apos;"), "<k>\"x\"'");
-        assert_eq!(percent_decode("a%20b%2Fc"), "a b/c");
-        assert_eq!(percent_decode("100%"), "100%");
-        assert_eq!(percent_decode("a%zzb"), "a%zzb");
-        assert_eq!(percent_decode("caf%C3%A9"), "café");
+        assert_eq!(form_decode("a%20b%2Fc"), "a b/c");
+        assert_eq!(form_decode("100%"), "100%");
+        assert_eq!(form_decode("1%2"), "1%2");
+        assert_eq!(form_decode("a%zzb"), "a%zzb");
+        assert_eq!(form_decode("caf%C3%A9"), "café");
+        assert_eq!(form_decode("a+b%2Bc"), "a b+c");
         assert_eq!(tag("<a><b>x</b></a>", "b"), Some("x"));
         assert_eq!(tag("<a></a>", "b"), None);
         assert_eq!(

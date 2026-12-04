@@ -19,6 +19,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
+use sutegi_crypto::{hex, random_bytes};
 
 /// Default cap on a single response body (64 MiB). A hostile or misconfigured
 /// endpoint cannot make the process allocate more than this.
@@ -242,16 +243,20 @@ impl HttpTransport for PlainHttp {
 /// - No redirect following, so a 3xx cannot replay the signature elsewhere.
 /// - TLS 1.2 floor; certificate and hostname verification left **on** (there
 ///   is deliberately no knob here that turns it off).
-/// - `--max-filesize` makes `curl` itself refuse an oversized body.
+/// - `--max-filesize` makes `curl` itself refuse an oversized body it was
+///   told the length of; an unannounced one is cut off **while it streams**:
+///   `curl`'s output is parsed as it arrives, and the child is killed the
+///   moment the cap is crossed. No path leaves a `curl` running or unreaped.
+/// - `--globoff`, so `[]{}` in a key are bytes, not a URL range to expand.
 /// - Interim `1xx` header blocks (`Expect: 100-continue`) are skipped, and a
 ///   proxy's `CONNECT` reply is suppressed, so the status read is the
 ///   origin's — not an `https_proxy`'s `200 Connection established`.
 /// - `-q` comes first in `argv`, so a `~/.curlrc` cannot undo any of this.
 ///
 /// The one thing that does hit disk: a `PUT` body is handed over as a
-/// `0600`, `O_EXCL`-created temp file (`curl` reads its upload from a file, and
-/// stdin is already carrying the config). It is removed as soon as `curl`
-/// exits. Point [`tmp_dir`](SystemCurl::tmp_dir) at a `tmpfs` if object bytes
+/// `0600`, `O_EXCL`-created temp file with a random name (`curl` reads its
+/// upload from a file, and stdin is already carrying the config). It is
+/// removed as soon as `curl` exits. Point [`tmp_dir`](SystemCurl::tmp_dir) at a `tmpfs` if object bytes
 /// must never land on a real filesystem.
 #[derive(Clone, Debug)]
 pub struct SystemCurl {
@@ -332,7 +337,7 @@ impl SystemCurl {
         ));
         c.push_str("tlsv1.2\n");
         c.push_str("silent\nshow-error\ninclude\nno-location\nhttp1.1\n");
-        c.push_str("suppress-connect-headers\n");
+        c.push_str("suppress-connect-headers\ngloboff\n");
         c.push_str(&format!("connect-timeout = \"{}\"\n", self.connect_timeout));
         c.push_str(&format!("max-time = \"{}\"\n", self.max_time));
         c.push_str(&format!("max-filesize = \"{}\"\n", self.max_body));
@@ -374,18 +379,19 @@ fn curl_escape(s: &str) -> String {
     out
 }
 
-/// A `0600`, exclusively-created temp file, removed on drop.
+/// Attempts at a fresh random temp name before giving up. 128 random bits
+/// collide only when someone is squatting on them; a few retries ride out
+/// the astronomically unlucky, not the adversary.
+const TEMP_ATTEMPTS: usize = 8;
+/// Cap on `curl`'s stderr kept for an error message.
+const MAX_STDERR: u64 = 16 * 1024;
+
+/// A `0600`, exclusively-created temp file with an unguessable name, removed
+/// on drop.
 struct TempFile(std::path::PathBuf);
 
 impl TempFile {
     fn write(dir: &std::path::Path, bytes: &[u8]) -> Result<TempFile, String> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let path = dir.join(format!(
-            "sutegi-s3-{}-{}.tmp",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -393,9 +399,21 @@ impl TempFile {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts
-            .open(&path)
-            .map_err(|e| format!("create {}: {e}", path.display()))?;
+        let mut attempt = 0;
+        let (mut f, path) = loop {
+            let name = hex(&random_bytes(16)?);
+            let path = dir.join(format!("sutegi-s3-{name}.tmp"));
+            match opts.open(&path) {
+                Ok(f) => break (f, path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    attempt += 1;
+                    if attempt >= TEMP_ATTEMPTS {
+                        return Err(format!("create {}: {e}", path.display()));
+                    }
+                }
+                Err(e) => return Err(format!("create {}: {e}", path.display())),
+            }
+        };
         let guard = TempFile(path);
         f.write_all(bytes)
             .and_then(|()| f.flush())
@@ -408,6 +426,53 @@ impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// A spawned `curl` that is killed and reaped unless [`wait`](Reaped::wait)
+/// collected it first — so an early `?` can neither leave it running nor
+/// leave a zombie behind.
+struct Reaped(Option<std::process::Child>);
+
+impl Reaped {
+    fn child(&mut self) -> Result<&mut std::process::Child, String> {
+        self.0
+            .as_mut()
+            .ok_or_else(|| "curl already reaped".to_string())
+    }
+
+    /// Kill (a no-op if it already exited) and reap.
+    fn kill(mut self) -> Result<std::process::ExitStatus, String> {
+        let mut child = self.0.take().ok_or("curl already reaped")?;
+        let _ = child.kill(); // fails only if it already exited
+        child.wait().map_err(|e| format!("wait for curl: {e}"))
+    }
+
+    /// Wait for a normal exit.
+    fn wait(mut self) -> Result<std::process::ExitStatus, String> {
+        let mut child = self.0.take().ok_or("curl already reaped")?;
+        child.wait().map_err(|e| format!("wait for curl: {e}"))
+    }
+}
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill(); // fails only if it already exited
+            let _ = child.wait(); // reap; nothing to report from a destructor
+        }
+    }
+}
+
+/// Drain `curl`'s stderr on its own thread (it must not block on a full
+/// pipe while we read stdout), keeping at most [`MAX_STDERR`] bytes.
+fn drain_stderr(stderr: std::process::ChildStderr) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut stderr = stderr;
+        let _ = stderr.by_ref().take(MAX_STDERR).read_to_end(&mut kept);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        String::from_utf8_lossy(&kept).trim().to_string()
+    })
 }
 
 impl HttpTransport for SystemCurl {
@@ -435,38 +500,60 @@ impl HttpTransport for SystemCurl {
         let config = self.config(req, staged.as_ref().map(|t| t.0.as_path()));
 
         // `-q` must be the very first argument or curl reads ~/.curlrc anyway.
-        let mut child = Command::new(&self.program)
-            .arg("-q")
-            .arg("--config")
-            .arg("-")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("spawn {}: {e}", self.program))?;
+        let mut child = Reaped(Some(
+            Command::new(&self.program)
+                .arg("-q")
+                .arg("--config")
+                .arg("-")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("spawn {}: {e}", self.program))?,
+        ));
+        let stderr = drain_stderr(
+            child
+                .child()?
+                .stderr
+                .take()
+                .ok_or("curl stderr unavailable")?,
+        );
+        // Dropping stdin after the write sends EOF: curl parses the whole
+        // config before it touches the network.
         child
+            .child()?
             .stdin
             .take()
             .ok_or("curl stdin unavailable")?
             .write_all(config.as_bytes())
             .map_err(|e| format!("write curl config: {e}"))?;
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("wait for curl: {e}"))?;
-        drop(staged);
+        let stdout = child
+            .child()?
+            .stdout
+            .take()
+            .ok_or("curl stdout unavailable")?;
 
-        if !out.status.success() {
-            return Err(format!(
-                "curl exited {}: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
+        // Parse as it streams: `read_response` bounds every line, the header
+        // count, the interim blocks and the body, so the cap bites mid-stream.
         let head_only = req.method.eq_ignore_ascii_case("HEAD");
-        let mut reader = BufReader::new(&out.stdout[..]);
+        let mut reader = BufReader::new(stdout);
         // curl has already de-chunked the body but echoes the original
         // `Transfer-Encoding`; its stdout ends where the body does.
-        read_response(&mut reader, self.max_body, head_only, Framing::ToEof)
+        let parsed = read_response(&mut reader, self.max_body, head_only, Framing::ToEof);
+        drop(reader);
+
+        let status = match parsed {
+            Ok(_) => child.wait()?,
+            Err(_) => child.kill()?,
+        };
+        drop(staged);
+        let stderr = stderr.join().unwrap_or_default();
+        // An exit code (not a signal) means curl stopped on its own: its own
+        // diagnosis beats our parse error on the truncated output.
+        if !status.success() && status.code().is_some() {
+            return Err(format!("curl exited {status}: {stderr}"));
+        }
+        parsed
     }
 }
 
@@ -894,6 +981,110 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir); // best-effort cleanup
         let res = res.unwrap();
         assert_eq!((res.status, res.body.as_slice()), (200, &b"hello"[..]));
+    }
+
+    /// Write an executable stand-in for `curl` into a fresh directory.
+    #[cfg(unix)]
+    fn fake_curl(name: &str, script: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("sutegi-fake-curl-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("curl");
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (dir, bin)
+    }
+
+    #[cfg(unix)]
+    fn get(url: &str) -> HttpRequest<'static> {
+        HttpRequest {
+            method: "GET",
+            url: url.to_string(),
+            headers: vec![],
+            body: b"",
+        }
+    }
+
+    /// A peer that never stops sending: the cap must bite while reading, and
+    /// the child must be killed — not buffered to EOF that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn curl_body_cap_is_enforced_while_reading() {
+        let (dir, bin) = fake_curl(
+            "endless",
+            "#!/bin/sh\ncat >/dev/null\nprintf 'HTTP/1.1 200 OK\\r\\n\\r\\n'\nexec yes\n",
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let program = bin.to_str().unwrap().to_string();
+        std::thread::spawn(move || {
+            let res = SystemCurl::at(&program)
+                .max_body(64 * 1024)
+                .send(&get("https://bucket.example.com/k"));
+            let _ = tx.send(res);
+        });
+        let res = rx.recv_timeout(Duration::from_secs(20));
+        let _ = std::fs::remove_dir_all(&dir); // best-effort cleanup
+        let err = res
+            .expect("send did not return: the cap was not enforced while reading")
+            .unwrap_err();
+        assert!(err.contains("exceeds cap"), "{err}");
+    }
+
+    /// A `curl` that dies before reading its config: the write fails, and the
+    /// child must still be reaped rather than left a zombie.
+    #[cfg(unix)]
+    #[test]
+    fn curl_is_reaped_when_the_config_write_fails() {
+        let (dir, bin) = fake_curl(
+            "early-exit",
+            "#!/bin/sh\necho $$ > \"$(dirname \"$0\")/pid\"\nexit 3\n",
+        );
+        // Bigger than any pipe buffer, so the write cannot complete before
+        // the child exits.
+        let mut req = get("https://bucket.example.com/k");
+        req.headers
+            .push(("x-amz-meta-pad".to_string(), "p".repeat(1 << 20)));
+        let res = SystemCurl::at(bin.to_str().unwrap()).send(&req);
+        assert!(res.is_err());
+        let pid = std::fs::read_to_string(dir.join("pid")).unwrap();
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir); // best-effort cleanup
+        let stat = String::from_utf8_lossy(&ps.stdout);
+        assert!(!stat.contains('Z'), "curl left as a zombie: {stat:?}");
+    }
+
+    #[test]
+    fn curl_config_disables_url_globbing() {
+        let cfg = SystemCurl::new().config(&get_static(), None);
+        assert!(cfg.contains("globoff\n"), "{cfg}");
+    }
+
+    fn get_static() -> HttpRequest<'static> {
+        HttpRequest {
+            method: "GET",
+            url: "https://bucket.example.com/a[1-2]{x,y}.txt".to_string(),
+            headers: vec![],
+            body: b"",
+        }
+    }
+
+    /// Names in a shared temp dir must not be guessable: a local user who
+    /// pre-creates the next one would otherwise fail every upload.
+    #[test]
+    fn temp_file_names_are_not_predictable() {
+        let dir = std::env::temp_dir().join(format!("sutegi-tmp-squat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for seq in 0..2_000 {
+            let squat = dir.join(format!("sutegi-s3-{}-{seq}.tmp", std::process::id()));
+            std::fs::write(squat, b"").unwrap();
+        }
+        let res = TempFile::write(&dir, b"x").map(|t| t.0.clone());
+        let _ = std::fs::remove_dir_all(&dir); // best-effort cleanup
+        res.unwrap();
     }
 
     #[test]

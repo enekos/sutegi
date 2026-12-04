@@ -234,7 +234,9 @@ impl S3Store {
     /// is `hex(sha256(body))`, never `UNSIGNED-PAYLOAD`), so the store rejects a
     /// body altered in flight — integrity that holds even over a plaintext
     /// transport. `extra` headers (`content-type`, …) are folded into the
-    /// signature; names are lowercased and values trimmed per SigV4.
+    /// signature; names are lowercased and values put in SigV4 canonical form
+    /// (trimmed, runs of spaces collapsed to one) — and **sent** in that form,
+    /// so what the store canonicalises is exactly what was signed.
     ///
     /// Returns `(url, headers)` ready to hand to an
     /// [`HttpTransport`](crate::transport::HttpTransport). `path` is a raw
@@ -273,7 +275,7 @@ impl S3Store {
             headers.push(("x-amz-security-token".to_string(), token.clone()));
         }
         for (k, v) in extra {
-            headers.push((k.to_ascii_lowercase(), v.trim().to_string()));
+            headers.push((k.to_ascii_lowercase(), canonical_header_value(v)));
         }
         headers.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -369,6 +371,19 @@ pub(crate) fn now_secs() -> Result<i64, String> {
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_secs() as i64)
+}
+
+/// A header value in SigV4 canonical form: trimmed, with every run of spaces
+/// collapsed to a single space.
+fn canonical_header_value(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for word in v.trim().split(' ').filter(|w| !w.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 /// `name=value&…`, each side SigV4-encoded. Callers pass params already sorted
@@ -569,6 +584,29 @@ mod tests {
             "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token,"
         ));
         assert!(auth.contains("Credential=AK/20231114/auto/s3/aws4_request,"));
+    }
+
+    #[test]
+    fn canonical_header_values_collapse_sequential_spaces() {
+        // SigV4 canonicalises `a   b` to `a b`; signing the raw value would
+        // make the store compute a different signature and refuse the request.
+        let sign = |v: &str| {
+            example_store().sign_request(
+                "PUT",
+                "/k",
+                "",
+                &[("x-amz-meta-note".to_string(), v.to_string())],
+                b"x",
+                1_369_353_600,
+            )
+        };
+        let (_, spaced) = sign("  a   b \t c  ");
+        let (_, single) = sign("a b \t c");
+        assert_eq!(header(&spaced, "x-amz-meta-note"), "a b \t c");
+        assert_eq!(
+            header(&spaced, "authorization"),
+            header(&single, "authorization")
+        );
     }
 
     #[test]
