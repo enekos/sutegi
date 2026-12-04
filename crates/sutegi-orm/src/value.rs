@@ -26,12 +26,12 @@ impl Value {
     pub fn to_json(&self) -> Json {
         match self {
             Value::Null => Json::Null,
-            Value::Int(i) => Json::Num(*i as f64),
-            Value::Real(r) => Json::Num(*r),
+            Value::Int(i) => Json::int(*i),
+            Value::Real(r) => Json::num(*r),
             Value::Text(s) => Json::str(s.clone()),
             Value::Bool(b) => Json::Bool(*b),
             Value::Json(j) => j.clone(),
-            Value::Vector(v) => Json::arr(v.iter().map(|x| Json::Num(*x as f64)).collect()),
+            Value::Vector(v) => Json::arr(v.iter().map(|x| Json::num(*x)).collect()),
         }
     }
 }
@@ -482,13 +482,13 @@ pub fn value_to_json(v: &Value) -> Json {
     let (t, val) = match v {
         Value::Null => ("null", Json::Null),
         Value::Int(i) => ("int", Json::int(*i)),
-        Value::Real(r) => ("real", Json::Num(*r)),
+        Value::Real(r) => ("real", Json::num(*r)),
         Value::Text(s) => ("text", Json::str(s.clone())),
         Value::Bool(b) => ("bool", Json::Bool(*b)),
         Value::Json(j) => ("json", j.clone()),
         Value::Vector(vec) => (
             "vector",
-            Json::arr(vec.iter().map(|x| Json::Num(*x as f64)).collect()),
+            Json::arr(vec.iter().map(|x| Json::num(*x)).collect()),
         ),
     };
     Json::obj(vec![("t", Json::str(t)), ("v", val)])
@@ -856,7 +856,7 @@ mod tests {
             Some(ColType::Vector { dim: Some(3) })
         );
         assert_eq!(Value::Bool(true).to_json(), Json::Bool(true));
-        assert_eq!(Value::Int(5).to_json(), Json::Num(5.0));
+        assert_eq!(Value::Int(5).to_json(), Json::int(5));
         assert_eq!(Value::Null.to_json(), Json::Null);
         assert_eq!(Value::Text("x".into()).to_json(), Json::str("x"));
     }
@@ -882,7 +882,7 @@ mod tests {
         assert_eq!(Value::Json(j.clone()).to_json(), j);
         assert_eq!(
             Value::Vector(vec![1.0, 2.5]).to_json(),
-            Json::arr(vec![Json::Num(1.0), Json::Num(2.5)])
+            Json::arr(vec![Json::num(1.0), Json::num(2.5)])
         );
     }
 

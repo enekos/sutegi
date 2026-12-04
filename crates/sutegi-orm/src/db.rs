@@ -695,7 +695,7 @@ fn sql_to_json(v: SqlValue) -> Json {
     match v {
         SqlValue::Null => Json::Null,
         SqlValue::Integer(i) => Json::int(i),
-        SqlValue::Real(r) => Json::Num(r),
+        SqlValue::Real(r) => Json::num(r),
         SqlValue::Text(s) => Json::str(s),
         SqlValue::Blob(b) => Json::str(String::from_utf8_lossy_owned(b)),
     }

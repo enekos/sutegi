@@ -268,7 +268,7 @@ pub(crate) fn is_truthy(v: &Json) -> bool {
     match v {
         Json::Null => false,
         Json::Bool(b) => *b,
-        Json::Num(n) => *n != 0.0,
+        Json::Num(n) => n.as_f64() != 0.0,
         Json::Str(s) => !s.is_empty(),
         Json::Arr(a) => !a.is_empty(),
         Json::Obj(_) => true,

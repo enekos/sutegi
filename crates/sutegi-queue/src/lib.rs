@@ -897,8 +897,10 @@ fn trace_fields(trace: Option<&str>) -> Vec<(String, LogValue<'static>)> {
             let value = match v {
                 Json::Null => LogValue::Null,
                 Json::Bool(b) => LogValue::Bool(b),
-                Json::Num(n) if n.fract() == 0.0 && n.abs() < 9.0e15 => LogValue::Int(n as i64),
-                Json::Num(n) => LogValue::Float(n),
+                Json::Num(n) => match n.as_i64() {
+                    Some(i) => LogValue::Int(i),
+                    None => LogValue::Float(n.as_f64()),
+                },
                 Json::Str(s) => LogValue::Str(Cow::Owned(s)),
                 Json::Arr(_) | Json::Obj(_) => return None,
             };

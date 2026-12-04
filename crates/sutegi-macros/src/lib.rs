@@ -828,15 +828,13 @@ fn value_wrapper(scalar: Scalar) -> proc_macro2::TokenStream {
 fn json_wrapper(scalar: Scalar) -> proc_macro2::TokenStream {
     match scalar {
         Scalar::Int => quote!(|v: _| ::sutegi::json::Json::int(v as i64)),
-        Scalar::Real => quote!(|v: _| ::sutegi::json::Json::Num(v as f64)),
+        Scalar::Real => quote!(|v: _| ::sutegi::json::Json::num(v as f64)),
         Scalar::Text => quote!(|v: ::std::string::String| ::sutegi::json::Json::Str(v)),
         Scalar::Bool => quote!(|v: bool| ::sutegi::json::Json::Bool(v)),
         // A JSON field serializes as itself.
         Scalar::Json => quote!(|v: ::sutegi::json::Json| v),
         Scalar::Vector => quote!(|v: ::std::vec::Vec<f32>| ::sutegi::json::Json::arr(
-            v.iter()
-                .map(|x| ::sutegi::json::Json::Num(*x as f64))
-                .collect()
+            v.iter().map(|x| ::sutegi::json::Json::num(*x)).collect()
         )),
     }
 }

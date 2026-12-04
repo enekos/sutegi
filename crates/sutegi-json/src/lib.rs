@@ -5,17 +5,24 @@
 //! we ship a compact hand-written value type, serializer, and parser. Keys
 //! are stored in a `BTreeMap` so output is deterministic — important when an
 //! agent diffs or caches the introspection surface.
+//!
+//! Numbers are exact: see [`Number`]. Parsing follows RFC 8259 strictly
+//! (number grammar, no raw control characters in strings); on duplicate
+//! object keys the last value wins.
 
 use std::collections::BTreeMap;
-use std::fmt::{self, NumBuffer, Write};
+use std::fmt::{self, Write};
 use std::ops::Index;
+
+mod number;
+pub use number::Number;
 
 /// A JSON value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {
     Null,
     Bool(bool),
-    Num(f64),
+    Num(Number),
     Str(String),
     Arr(Vec<Json>),
     Obj(BTreeMap<String, Json>),
@@ -35,16 +42,15 @@ impl Json {
         Json::Str(s.into())
     }
 
-    /// Build a `Json::Num` from a float-compatible value.
+    /// Build a `Json::Num` from a float-compatible value. Integral values
+    /// are stored as exact integers (see [`Number`]).
     pub fn num(n: impl Into<f64>) -> Json {
-        Json::Num(n.into())
+        Json::Num(Number::from(n.into()))
     }
 
-    /// Build a `Json::Num` from a 64-bit integer. (`i64: Into<f64>` is not
-    /// provided by std because the conversion is lossy for large values, so we
-    /// offer an explicit constructor.)
+    /// Build a `Json::Num` from a 64-bit integer, exactly.
     pub fn int(n: i64) -> Json {
-        Json::Num(n as f64)
+        Json::Num(Number::from(n))
     }
 
     /// Build a `Json::Obj` from key/value pairs, preserving insertion intent
@@ -78,12 +84,18 @@ impl Json {
         }
     }
 
-    /// Read the number payload, if this is a number.
-    pub fn as_f64(&self) -> Option<f64> {
+    /// Borrow the number payload, if this is a number.
+    pub fn as_number(&self) -> Option<&Number> {
         match self {
-            Json::Num(n) => Some(*n),
+            Json::Num(n) => Some(n),
             _ => None,
         }
+    }
+
+    /// Read the number payload as the nearest `f64`, if this is a number
+    /// (see [`Number::as_f64`] for when that rounds).
+    pub fn as_f64(&self) -> Option<f64> {
+        self.as_number().map(Number::as_f64)
     }
 
     /// Read the boolean payload, if this is a bool.
@@ -94,12 +106,15 @@ impl Json {
         }
     }
 
-    /// Read an integer payload (only if the number is integral).
+    /// Read an integer payload — only if the number is an integer that fits
+    /// `i64` exactly (never saturated or truncated).
     pub fn as_i64(&self) -> Option<i64> {
-        match self {
-            Json::Num(n) if n.fract() == 0.0 && n.is_finite() => Some(*n as i64),
-            _ => None,
-        }
+        self.as_number().and_then(Number::as_i64)
+    }
+
+    /// Read a non-negative integer payload that fits `u64` exactly.
+    pub fn as_u64(&self) -> Option<u64> {
+        self.as_number().and_then(Number::as_u64)
     }
 
     /// Borrow the array payload, if this is an array.
@@ -188,15 +203,7 @@ impl Json {
             Json::Null => out.push_str("null"),
             Json::Bool(true) => out.push_str("true"),
             Json::Bool(false) => out.push_str("false"),
-            Json::Num(n) => {
-                if n.is_finite() && n.fract() == 0.0 && n.abs() < 1e15 {
-                    out.push_str((*n as i64).format_into(&mut NumBuffer::new()));
-                } else if n.is_finite() {
-                    let _ = write!(out, "{}", n);
-                } else {
-                    out.push_str("null") // JSON has no Inf/NaN
-                }
-            }
+            Json::Num(n) => n.write_to(out),
             Json::Str(s) => escape_into(out, s),
             Json::Arr(a) => {
                 out.push('[');
@@ -224,6 +231,11 @@ impl Json {
     }
 
     /// Parse a JSON document. Returns an error string on malformed input.
+    ///
+    /// Strict RFC 8259: numbers must match the JSON grammar (`01`, `1.`,
+    /// `-.5`, `NaN`, `inf` are errors) and strings may not contain raw control
+    /// characters. Integers and long decimals keep every digit (see
+    /// [`Number`]). Duplicate object keys are accepted; the last value wins.
     pub fn parse(input: &str) -> Result<Json, String> {
         let mut p = Parser {
             src: input,
@@ -257,26 +269,16 @@ impl From<bool> for Json {
         Json::Bool(b)
     }
 }
-impl From<i64> for Json {
-    fn from(n: i64) -> Json {
-        Json::Num(n as f64)
-    }
+macro_rules! from_number {
+    ($($t:ty),*) => {$(
+        impl From<$t> for Json {
+            fn from(n: $t) -> Json {
+                Json::Num(Number::from(n))
+            }
+        }
+    )*};
 }
-impl From<i32> for Json {
-    fn from(n: i32) -> Json {
-        Json::Num(n as f64)
-    }
-}
-impl From<f64> for Json {
-    fn from(n: f64) -> Json {
-        Json::Num(n)
-    }
-}
-impl From<usize> for Json {
-    fn from(n: usize) -> Json {
-        Json::Num(n as f64)
-    }
-}
+from_number!(i64, i32, u64, u32, usize, f64, Number);
 impl<T: Into<Json>> From<Vec<T>> for Json {
     fn from(v: Vec<T>) -> Json {
         Json::Arr(v.into_iter().map(Into::into).collect())
@@ -538,6 +540,13 @@ impl Parser<'_> {
                     }
                     run = self.pos;
                 }
+                // RFC 8259 §7: control characters must be escaped.
+                Some(c) if c < 0x20 => {
+                    return Err(format!(
+                        "unescaped control character 0x{c:02x} in string at {}",
+                        self.pos
+                    ));
+                }
                 // Any other byte — including UTF-8 continuation bytes — just
                 // extends the run; it is copied wholesale at the next boundary.
                 Some(_) => self.pos += 1,
@@ -548,22 +557,10 @@ impl Parser<'_> {
 
     fn number(&mut self) -> Result<Json, String> {
         let start = self.pos;
-        while let Some(c) = self.peek() {
-            if c == b'-' || c == b'+' || c == b'.' || c == b'e' || c == b'E' || c.is_ascii_digit() {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        let raw = &self.src[start..self.pos];
-        match raw.parse::<f64>() {
-            // A number that overflows f64 parses to ±inf, which the serializer
-            // renders as `null` — so accepting it would silently mutate the
-            // value across a round-trip. Reject non-finite instead.
-            Ok(n) if n.is_finite() => Ok(Json::Num(n)),
-            Ok(_) => Err(format!("number out of range '{raw}'")),
-            Err(_) => Err(format!("invalid number '{raw}'")),
-        }
+        let (end, shape) = number::scan(self.src.as_bytes(), start)
+            .ok_or_else(|| format!("invalid number at {start}"))?;
+        self.pos = end;
+        Number::from_scanned(&self.src[start..end], shape).map(Json::Num)
     }
 
     fn boolean(&mut self) -> Result<Json, String> {
@@ -637,7 +634,7 @@ mod tests {
     #[test]
     fn integers_render_without_decimal() {
         assert_eq!(Json::num(42).to_string(), "42");
-        assert_eq!(Json::Num(1.5).to_string(), "1.5");
+        assert_eq!(Json::num(1.5).to_string(), "1.5");
     }
 
     #[test]
@@ -710,12 +707,12 @@ mod tests {
     #[test]
     fn number_display_edge_cases() {
         // Non-finite numbers are not valid JSON → rendered as null.
-        assert_eq!(Json::Num(f64::INFINITY).to_string(), "null");
-        assert_eq!(Json::Num(f64::NAN).to_string(), "null");
+        assert_eq!(Json::num(f64::INFINITY).to_string(), "null");
+        assert_eq!(Json::num(f64::NAN).to_string(), "null");
         // Negative integral floats render without a decimal point.
-        assert_eq!(Json::Num(-7.0).to_string(), "-7");
+        assert_eq!(Json::num(-7.0).to_string(), "-7");
         // as_i64 rejects fractional numbers.
-        assert_eq!(Json::Num(2.5).as_i64(), None);
+        assert_eq!(Json::num(2.5).as_i64(), None);
         assert_eq!(Json::int(-42).as_i64(), Some(-42));
     }
 

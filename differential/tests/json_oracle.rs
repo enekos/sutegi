@@ -8,9 +8,8 @@
 //!      serialize it with `serde_json`, and require sutegi to parse it back to
 //!      an equal value. Anything serde can emit, sutegi must read correctly.
 //!   2. **Mutual-accept agreement.** Over random strings, whenever *both*
-//!      parsers accept, their values must match. sutegi is allowed to be more
-//!      lenient (accept where serde rejects) — those are counted, not failed —
-//!      but it may never disagree on a shared accept, nor panic.
+//!      parsers accept, their values must match; sutegi may never accept what
+//!      serde rejects, disagree on a shared accept, or panic.
 //!
 //! Deterministic (fixed-seed splitmix64) for reproducibility.
 
@@ -25,24 +24,27 @@ fn splitmix(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Generate an arbitrary `serde_json::Value`, bounded in depth and in numeric
-/// range (values stay inside f64's exact-integer range so a lossless round-trip
-/// through sutegi's f64-backed numbers is a fair expectation).
+/// Generate an arbitrary `serde_json::Value`, bounded in depth. Integers span
+/// the whole `i64` and `u64` range: sutegi stores them exactly, so a lossless
+/// round-trip is required, not approximated.
 fn gen_value(seed: &mut u64, depth: u32) -> SVal {
     let pick = splitmix(seed) % if depth == 0 { 4 } else { 6 };
     match pick {
         0 => SVal::Null,
         1 => SVal::Bool(splitmix(seed) & 1 == 0),
         2 => {
-            // Integers in a safe range, plus the occasional simple decimal.
-            if splitmix(seed) & 1 == 0 {
-                let n = (splitmix(seed) % 2_000_000) as i64 - 1_000_000;
-                SVal::from(n)
-            } else {
+            // Small integers, full-range i64/u64 (past f64's 2^53), and the
+            // occasional simple decimal.
+            match splitmix(seed) % 4 {
+                0 => SVal::from((splitmix(seed) % 2_000_000) as i64 - 1_000_000),
+                1 => SVal::from(splitmix(seed) as i64),
+                2 => SVal::from(splitmix(seed)),
+                _ => {
                 let n = ((splitmix(seed) % 20_000) as f64) / 100.0;
                 serde_json::Number::from_f64(n)
                     .map(SVal::Number)
                     .unwrap_or(SVal::Null)
+                }
             }
         }
         3 => SVal::String(gen_string(seed)),
@@ -83,11 +85,17 @@ fn agree(s: &SVal, j: &Json) -> bool {
         // for pathological inputs (e.g. `97.404E52`). sutegi uses std's
         // `parse::<f64>()`; that ULP-level divergence from serde is benign, not
         // a mis-parse. A real disagreement (1 vs 2, truncation) still fails.
+        //
+        // Integers serde holds exactly (i64/u64) must match *exactly*: that is
+        // the whole point of sutegi's exact numbers (ids past 2^53).
+        (SVal::Number(a), Json::Num(b)) if a.is_i64() => a.as_i64() == b.as_i64(),
+        (SVal::Number(a), Json::Num(b)) if a.is_u64() => a.as_u64() == b.as_u64(),
         (SVal::Number(a), Json::Num(b)) => a
             .as_f64()
             .map(|f| {
+                let b = b.as_f64();
                 let scale = f.abs().max(b.abs()).max(1.0);
-                (f - *b).abs() <= 1e-9 * scale
+                (f - b).abs() <= 1e-9 * scale
             })
             .unwrap_or(false),
         (SVal::String(a), Json::Str(b)) => a == b,
@@ -122,7 +130,7 @@ fn sutegi_parses_everything_serde_emits() {
 #[test]
 fn mutual_accepts_agree_and_no_panic() {
     let mut seed = 0x0000_0DEA_D000_0002u64;
-    let mut lenient = 0u64; // sutegi accepted where serde rejected (allowed)
+    let mut lenient = 0u64; // sutegi accepted where serde rejected
     for _ in 0..200_000 {
         let len = (splitmix(&mut seed) as usize) % 40;
         let alphabet = b"{}[]\":,0123456789.-+eEtfnul \t\n\\/ru";
@@ -141,7 +149,7 @@ fn mutual_accepts_agree_and_no_panic() {
             _ => {}
         }
     }
-    // Not an assertion — just a visible record of how much more lenient the
-    // hand-rolled parser is than the reference (run with --nocapture).
-    println!("sutegi accepted {lenient} inputs serde rejected (leniency, allowed)");
+    // The parser follows RFC 8259 strictly (number grammar, no raw control
+    // characters), so it may no longer accept anything serde rejects.
+    assert_eq!(lenient, 0, "sutegi accepted inputs serde rejected");
 }
