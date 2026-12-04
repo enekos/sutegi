@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+A hardening pass from a full audit of 0.16.0. Several fixes change public APIs; see **Changed**.
+
+### Security
+
+- Auth: **email verification links bind to the address** they were mailed to. Before, a link minted for the attacker's own address verified whatever address the account held when it was clicked.
+- Auth: **revocation is real.** A per-user credential generation (`users.auth_epoch`, migrated in place) is bound into sessions, remember-me tokens and reset links. Password change, password reset and `logout_everywhere` advance it. `logout` revokes the presented session server-side, a reset revokes API tokens when `Auth::tokens` is attached, and reset links die on email change and apply as a compare-and-swap.
+- Sessions: cookies are **encrypted** (ChaCha20-Poly1305) and carry an expiry enforced on load. `Sessions::token` has a purpose and an expiry inside the MAC. Cleared cookies keep `HttpOnly`/`SameSite`/`Secure`.
+- HTTP: **idle and dripping clients can no longer pin workers.** Every read is armed with the time left to the request deadline, a new connection gets `first_byte_timeout` (5 s), keep-alive connections retire at `max_connection_age` (60 s), and 408/413/429/431 close the connection.
+- HTTP: the request line must be exactly `METHOD SP target SP HTTP/1.x CRLF`; HTTP/1.1 needs exactly one `Host`.
+- Web: `rate_limit` keeps a bounded client table, keys IPv6 by /64, and trusts `X-Forwarded-For` only from proxies listed with `RateLimit::trust_proxies`. Failed ops-guard attempts are throttled per client. `/__tools` requires `content-type: application/json`, and `ops_public` only answers loopback or `ops_hosts` `Host` headers, so DNS rebinding and no-cors pages cannot reach the ops surface.
+- Web: **`download` serves user content safely by default**: `nosniff`, a CSP sandbox, and `content-disposition: attachment` unless the type is passive media. `static_dir` no longer follows symlinks out of its root and streams files instead of reading them whole.
+- Web/auth/hexagon/facade: 5xx detail no longer reaches clients from model binding, `AppError::internal`, auth guards or panicking handlers.
+- Template: an escaped `{{ }}` at the start of a URL attribute (`href`, `src`, `action`, …) is scheme-checked (anything but relative/http/https/mailto/tel renders `about:invalid`). The `json` filter is script-safe. Renders are bounded (4M nodes, 32 MiB). The mail theme sanitises action and logo URLs.
+- Log: the text format escapes control and bidi characters, and secret redaction normalises keys (`X-Api-Key`, `session_id`, `password_hash`, `jwt`, … are now redacted).
+- WebSocket: inbound buffers are hard-capped and discarded after a protocol error or Close. Channel topic, event and ref lengths are capped, and error replies never echo input.
+- Postgres: SCRAM-only authentication by default (`AuthMethods::LEGACY` opts back into MD5/cleartext).
+- Storage: `validate_key` rejects `:`, Windows-special segments and device names, and `FsStorage` checks joined paths stay under the root. `SystemCurl` caps responses while streaming, reaps curl on every path, uses random temp names and `--globoff`.
+- CLI: scaffold names are validated, so `make:model ../../x` can't write outside the project or inject code.
+- Kv: `scan_prefix` matches its prefix literally (`%` and `_` are no longer wildcards). Reserved words are rejected as identifiers.
+- PHC iteration counts are bounded to 1,000..=10,000,000.
+
+### Fixed
+
+- Postgres: **a transaction whose COMMIT the server turned into a ROLLBACK now returns an error** instead of `Ok` with every write lost. The pool rolls back or discards connections a borrower left inside a transaction. Timed-out statements are cancelled on the server (CancelRequest). `Pg::lock` waits under `lock_timeout`. Prepared statements no longer leak when their first execution fails.
+- JSON: **numbers are exact.** `Json::Num` holds a `Number` (exact `i64`, round-tripping `f64`, or decimal text), so Postgres `int8` ids above 2^53 and `numeric` values no longer round, and `as_i64` returns `None` instead of saturating. The parser follows RFC 8259 strictly. Integer-heavy parsing is about 19% faster; float-heavy parsing is about 10% slower.
+- Queue: **a long-running job is no longer dead-lettered while it runs.** Workers renew the lease in the background, and a stalled worker's late settle records the real outcome.
+- Events: a projection whose handler keeps failing is parked after `park_after` failures (default 10) instead of retrying forever; `status()` and `resume()` manage it.
+- ORM: SQLite table-rebuild migrations keep FTS sync triggers (and `search::setup` repairs missing ones). `watch()` sees long transactions, unfiltered deletes and mixed-case tables, reconnects its Postgres LISTEN session, and coalesces slow subscribers. A join without `select` projects the base table, `count` respects DISTINCT/GROUP BY, negative limits are rejected, and `$.null` JSON paths work on Postgres. `?` placeholders skip comments, `E''` strings and dollar quotes (`??` is a literal `?`).
+- Storage: S3 works on **SSE-KMS buckets** (uploads send a store-verified `x-amz-checksum-sha256`; downloads verify it). Listings decode `+` as a space, and SigV4 collapses repeated spaces in header values.
+- Actors: a panicking child factory counts as a crash instead of killing the supervisor. `ActorRef::stop` never blocks (self-stop with a full mailbox no longer deadlocks). Dead unsupervised actors leave the registry.
+- WebSocket: the connection slot is reserved before the 101, so a full server answers 503. `Poller::del` really deregisters on epoll and kqueue. No Pong after Close. Oversized unfragmented messages close with 1009. Stale sockets can't kick or track the current membership.
+- Web: HEAD falls back to GET routes, and 405 responses carry `Allow`. A panicking handler still runs after-middleware, the access log and metrics.
+- Validate: schemas with keywords the validator can't enforce are refused at tool registration. Type arrays, `const`, exclusive bounds, `additionalProperties`, item counts, `uniqueItems`, `allOf`/`anyOf`/`oneOf`/`not` and common formats are enforced. NaN and infinity fail numeric rules.
+- pgext: the out-of-memory hook only raises FATAL on the backend thread.
+- REPL: `connect` supports a bearer token (`SUTEGI_TOKEN` in the CLI) and caps responses.
+
+### Changed
+
+- **BREAKING (json):** `Json::Num` wraps `Number`, not `f64`. Non-RFC-8259 input (`01`, `NaN`, raw control characters) no longer parses. ORM `get_i64` rejects inexact values.
+- **BREAKING (auth/session):** `Sessions::save`/`cookie_for`, `Auth::login`, `Auth::user_id` and `logout_everywhere` return `Result`. `Auth::logout(req, resp)` replaces `logout`/`logout_from`. `Sessions::token(purpose, value, ttl)` and `verify_token(purpose, token)`. `send_password_reset` returns `Result<()>`, `reset_password` takes `&Auth`, `Auth::change_password` takes `ApiTokens::{Keep, Revoke}`, and `Remember::consume` returns `Option<Redeemed>`. **Existing session cookies, remember tokens and outstanding links stop working once on upgrade.**
+- **BREAKING (pg):** SCRAM-only by default; sessions run with `TimeZone=UTC`, `DateStyle=ISO, MDY`, `client_encoding=UTF8`.
+- **BREAKING (http/web):** `Limits` has two new fields. Loose request lines and Host-less HTTP/1.1 are refused. Tool calls must send `content-type: application/json`. `download` serves non-passive types as attachments. `AppError` gains `Forbidden`, and hexagon 5xx bodies are `{"error":"internal error"}`. Form values like `007` stay strings.
+- **BREAKING (template):** other schemes in URL attributes render `about:invalid` (use `{!! !!}` for trusted ones).
+- **BREAKING (actors):** `Supervisor::start()` returns `Result<SupervisorHandle, StartError>`.
+- **BREAKING (orm):** `Kv::with_table` returns `Result`; reserved-word identifiers are rejected.
+- **BREAKING (storage/repl):** `S3Storage::verify_etag` is now `verify_integrity`; `Repl::connect` returns `Result`.
+- `sutegi_projections` gains `failures`, `last_error` and `parked_at` columns (added by `migrate`).
+
 ### Added
 
 - `sutegi-otel` and the `otel` feature add OpenTelemetry tracing on `std` only: W3C `traceparent` propagation, parent-based and ratio sampling, and batched OTLP/HTTP JSON export configured from the standard `OTEL_*` variables. Requests get server spans named by route, ORM statements get client spans, and queue jobs get producer and consumer spans that continue the dispatching request's trace. Log lines inside a sampled span carry `trace_id` and `span_id`. `/__traces` serves recent spans to agents behind the ops guard. [Tracing guide](docs/TRACING.md)

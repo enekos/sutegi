@@ -581,12 +581,14 @@ built-in text+HTML templates, signed expiring links, no state tables:
 let mail = AuthMail::new(mailer, secret.as_bytes(), "https://app.example.com", "MyApp");
 mail.send_verification(&user)?;                     // on register; 24h link
 mail.confirm_email(&auth.users, &token)?;           // flips users.verified_at
-mail.send_password_reset(&auth.users, &email)?;     // 1h link; unknown emails: silent Ok
-mail.reset_password(&auth.users, &token, &new_pw)?; // single-use in effect
+mail.send_password_reset(&auth.users, &email)?;     // 1h link; unknown emails: same work, silent Ok
+mail.reset_password(&auth, &token, &new_pw)?;       // compare-and-swap: one use wins
 ```
 
-Reset links are **bound to the current password hash**: the moment the
-password changes, every outstanding reset link dies — stateless single-use.
+Reset links are **bound to the user's credential generation and address**:
+a password change, an email change or `logout_everywhere` kills every
+outstanding link, and applying one revokes the user's sessions, remember
+tokens and (with `Auth::tokens` attached) API tokens.
 See `examples/auth` for the full flow wired into routes.
 
 ## Calls
