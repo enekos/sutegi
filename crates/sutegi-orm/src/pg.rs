@@ -296,7 +296,9 @@ impl Pg {
     }
 
     /// Run `f` inside a single-connection transaction: `BEGIN`, then `COMMIT`
-    /// on `Ok` or `ROLLBACK` on `Err`. The closure receives a [`Tx`], which is
+    /// on `Ok` or `ROLLBACK` on `Err`. An `Ok` from a transaction the server
+    /// already aborted (a statement failed and `f` swallowed the error) is
+    /// an error: the server rolls back instead of committing. The closure receives a [`Tx`], which is
     /// a [`Backend`] pinned to one connection — so the query builder + `Model`
     /// surface all run inside the transaction (unlike a raw `Client`).
     pub fn transaction<T>(&self, f: impl FnOnce(&Tx) -> Result<T, String>) -> Result<T, String> {
@@ -331,7 +333,7 @@ impl Pg {
             };
             match f(&tx) {
                 Ok(value) => {
-                    tx.client.borrow_mut().batch("COMMIT")?;
+                    tx.client.borrow_mut().commit()?;
                     Ok(value)
                 }
                 Err(e) => {
@@ -414,9 +416,12 @@ impl Backend for Pg {
         }
     }
 
-    /// Server-side blocking wait: `pg_advisory_lock` under `statement_timeout`
+    /// Server-side blocking wait: `pg_advisory_lock` under `lock_timeout`
     /// instead of the default client-side polling (which would redial per
-    /// attempt on this backend).
+    /// attempt on this backend). The dedicated connection's I/O timeout is
+    /// raised past `timeout`, so the server's answer — acquired, or a lock
+    /// timeout reported as `Ok(None)` — always arrives before the client
+    /// would give up on the socket.
     fn lock(
         &self,
         name: &str,
@@ -425,9 +430,13 @@ impl Backend for Pg {
         if timeout.is_zero() {
             return self.try_lock(name);
         }
-        let mut client = Client::connect(self.pool.config())?;
-        let ms = timeout.as_millis().min(i64::MAX as u128);
-        client.batch(&format!("SET statement_timeout = {ms}"))?;
+        let mut cfg = self.pool.config().clone();
+        cfg.timeout = cfg
+            .timeout
+            .map(|io| io.max(timeout.saturating_add(LOCK_IO_SLACK)));
+        let mut client = Client::connect(&cfg)?;
+        let ms = timeout.as_millis().clamp(1, i32::MAX as u128);
+        client.batch(&format!("SET lock_timeout = {ms}"))?;
         let key = crate::backend::lock_key(name);
         // pg_advisory_lock returns void — the statement *succeeding* is the
         // acquisition; the timeout firing while queued is the miss.
@@ -437,13 +446,13 @@ impl Backend for Pg {
         ) {
             Ok(_) => {
                 // The session lives on inside the guard; don't let the
-                // acquisition timeout cancel the holder's later statements.
-                client.batch("SET statement_timeout = 0")?;
+                // acquisition timeout bound the holder's later statements.
+                client.batch("SET lock_timeout = 0")?;
                 Ok(Some(crate::backend::LockGuard::new(name, Box::new(client))))
             }
-            // 57014 = query_canceled: the statement_timeout fired while
-            // queued behind the current holder.
-            Err(e) if e.contains("57014") => Ok(None),
+            // 55P03 = lock_not_available: lock_timeout fired while queued
+            // behind the current holder.
+            Err(e) if e.contains("55P03") => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -476,6 +485,10 @@ impl Backend for Pg {
             .map(|n| n as usize)
     }
 }
+
+/// Headroom between a [`Pg::lock`] wait and its connection's I/O timeout, for
+/// the server's lock-timeout answer to travel back.
+const LOCK_IO_SLACK: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Render one [`Value`] in COPY text format: `\N` for NULL, `t`/`f` booleans,
 /// and `\\ \t \n \r` escaped inside text so field/row delimiters survive.

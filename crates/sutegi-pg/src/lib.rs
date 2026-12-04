@@ -4,8 +4,10 @@
 //! socket; share work across threads with a [`Pool`].
 //!
 //! What it supports:
-//! - Auth: **SCRAM-SHA-256** (the modern default), **MD5**, and cleartext —
-//!   the last refused unless opted into via [`Config::require_auth`].
+//! - Auth: **SCRAM-SHA-256** only by default; MD5, cleartext and trust are
+//!   refused unless opted into via [`Config::require_auth`].
+//! - A pinned session: the startup packet sets `client_encoding=UTF8`,
+//!   `DateStyle=ISO, MDY` and `TimeZone=UTC`, whatever the server defaults.
 //! - The **extended query protocol** with bound parameters (text format),
 //!   so every query is parameterized and injection-safe.
 //! - Rows decoded straight into [`sutegi_json::Json`], typed by column OID —
@@ -63,14 +65,16 @@ pub struct Config {
     pub password: Option<String>,
     pub dbname: String,
     /// Applied as the socket connect/read/write timeout when set, and as the
-    /// longest a [`Pool`] checkout waits for a free connection.
+    /// longest a [`Pool`] checkout waits for a free connection. A read that
+    /// times out sends the server a `CancelRequest` for the running statement
+    /// and discards the connection, so it also acts as a statement timeout.
     pub timeout: Option<Duration>,
     /// Reuse server-side prepared statements per connection (the default).
     /// Set `false` to force every query through an unnamed statement.
     pub statement_cache: bool,
     /// Which authentication methods the server may ask for. Defaults to
-    /// [`AuthMethods::default`]: SCRAM-SHA-256, MD5 and trust, but never a
-    /// cleartext password. Set from a URL with libpq's `require_auth` param.
+    /// [`AuthMethods::default`]: SCRAM-SHA-256 only. Set from a URL with
+    /// libpq's `require_auth` param.
     pub require_auth: AuthMethods,
 }
 
@@ -78,10 +82,11 @@ pub struct Config {
 /// `require_auth`. With no TLS on the wire the *server* (or a MITM) picks the
 /// method, so whatever is allowed here is what an attacker can steer to.
 ///
-/// The default refuses a cleartext password (it would hand the password to
-/// whoever answers) and keeps MD5 for legacy servers; MD5 leaks only a
-/// salted hash, but it is a replayable credential — drop it with
-/// `require_auth=scram-sha-256` once every server speaks SCRAM.
+/// The default is SCRAM-SHA-256 alone, the only method that also proves the
+/// server knows the password. A legacy server needs an explicit opt-in:
+/// `require_auth=scram-sha-256,md5` (MD5 leaks a salted, replayable hash),
+/// `…,password` (hands the password to whoever answers) or `…,none` (trust,
+/// which lets a MITM skip authentication) — or [`AuthMethods::LEGACY`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AuthMethods {
     /// No challenge at all (`trust`): the server answers `AuthenticationOk`
@@ -96,14 +101,28 @@ pub struct AuthMethods {
     pub scram_sha_256: bool,
 }
 
+impl AuthMethods {
+    /// SCRAM-SHA-256 only: the default.
+    pub const SCRAM_ONLY: AuthMethods = AuthMethods {
+        none: false,
+        password: false,
+        md5: false,
+        scram_sha_256: true,
+    };
+
+    /// The previous default, for servers not yet on SCRAM: SCRAM, MD5 and
+    /// trust, but still never a cleartext password.
+    pub const LEGACY: AuthMethods = AuthMethods {
+        none: true,
+        password: false,
+        md5: true,
+        scram_sha_256: true,
+    };
+}
+
 impl Default for AuthMethods {
     fn default() -> Self {
-        AuthMethods {
-            none: true,
-            password: false,
-            md5: true,
-            scram_sha_256: true,
-        }
+        AuthMethods::SCRAM_ONLY
     }
 }
 
@@ -323,7 +342,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy_owned(out)
 }
 
-pub use protocol::Client;
+pub use protocol::{Client, TxStatus};
 
 #[cfg(test)]
 mod config_tests {
@@ -344,11 +363,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cleartext_is_refused_by_default_and_md5_kept() {
+    fn default_auth_is_scram_only() {
         let cfg = Config::from_url("postgres://u:p@h/db").unwrap();
-        assert!(!cfg.require_auth.password);
-        assert!(cfg.require_auth.md5 && cfg.require_auth.scram_sha_256);
+        assert_eq!(cfg.require_auth, AuthMethods::SCRAM_ONLY);
         assert_eq!(Config::default().require_auth, cfg.require_auth);
+        let legacy = Config::from_url("postgres://u:p@h/db?require_auth=scram-sha-256,md5,none")
+            .unwrap()
+            .require_auth;
+        assert_eq!(legacy, AuthMethods::LEGACY);
     }
 
     #[test]

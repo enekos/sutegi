@@ -1,8 +1,9 @@
 //! PostgreSQL frontend/backend protocol v3 over a blocking socket.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
 
 use sutegi_json::{Json, Number};
 
@@ -11,6 +12,31 @@ use crate::{Config, PgValue};
 
 /// Protocol version 3.0 (`0x00030000`).
 const PROTOCOL_VERSION: i32 = 196608;
+
+/// The `CancelRequest` code (`1234 << 16 | 5678`), sent in place of a
+/// protocol version on a fresh connection.
+const CANCEL_REQUEST_CODE: i32 = 80877102;
+
+/// Session settings pinned in the startup packet, so decoding never depends
+/// on how the server or the role happens to be configured: text arrives as
+/// UTF-8, dates as ISO 8601, and `timestamptz` renders in UTC.
+const STARTUP_PARAMS: [(&str, &str); 3] = [
+    ("client_encoding", "UTF8"),
+    ("DateStyle", "ISO, MDY"),
+    ("TimeZone", "UTC"),
+];
+
+/// Largest `BackendKeyData` accepted: a 4-byte pid plus a secret key of at
+/// most 256 bytes (protocol 3.2's bound; 3.0 servers send 4).
+const MAX_BACKEND_KEY_LEN: usize = 4 + 256;
+
+/// How long dialing the server to deliver a `CancelRequest` may take when the
+/// connection has no I/O timeout of its own.
+const CANCEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The server's error when `COMMIT` meets a transaction an earlier statement
+/// already aborted; the server rolls it back instead.
+const TX_ABORTED: &str = "transaction aborted by an earlier error; rolled back";
 
 /// Cap on distinct statements cached per connection. Once reached, further
 /// novel SQL runs through the unnamed statement rather than growing without
@@ -26,12 +52,45 @@ const MAX_MSG_LEN: usize = 1 << 30;
 /// the bytes arrive.
 const RECV_PREALLOC_MAX: usize = 64 * 1024;
 
+/// Transaction state of a session, as the server reports it in every
+/// `ReadyForQuery`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxStatus {
+    /// Not in a transaction block (`I`).
+    Idle,
+    /// Inside a transaction block (`T`).
+    InTransaction,
+    /// Inside a failed transaction block (`E`): every statement is refused
+    /// until `ROLLBACK`, and `COMMIT` rolls back.
+    Failed,
+}
+
+impl TxStatus {
+    fn from_byte(b: u8) -> Option<TxStatus> {
+        match b {
+            b'I' => Some(TxStatus::Idle),
+            b'T' => Some(TxStatus::InTransaction),
+            b'E' => Some(TxStatus::Failed),
+            _ => None,
+        }
+    }
+}
+
 /// One live connection to a backend.
 pub struct Client {
     write: TcpStream,
     read: std::io::BufReader<TcpStream>,
     /// Set once the connection is known to be broken so the pool drops it.
     broken: bool,
+    /// From the latest `ReadyForQuery`.
+    tx_status: TxStatus,
+    /// The server, for delivering a `CancelRequest` on a fresh socket.
+    peer: SocketAddr,
+    /// A ready-to-send `CancelRequest` built from the session's
+    /// `BackendKeyData`; `None` until (and unless) the server sends one.
+    cancel_packet: Option<Vec<u8>>,
+    /// The connection's I/O timeout, also bounding the cancel dial.
+    io_timeout: Option<Duration>,
     /// SQL text → server-side prepared-statement name, so a repeated query
     /// skips the `Parse` step. Empty/disabled means always use the unnamed
     /// statement. Reset implicitly when the connection (and this `Client`) is
@@ -65,6 +124,9 @@ impl Client {
             stream.set_read_timeout(Some(t)).ok();
             stream.set_write_timeout(Some(t)).ok();
         }
+        let peer = stream
+            .peer_addr()
+            .map_err(|e| format!("peer address: {e}"))?;
         let read = std::io::BufReader::new(
             stream
                 .try_clone()
@@ -74,6 +136,10 @@ impl Client {
             write: stream,
             read,
             broken: false,
+            tx_status: TxStatus::Idle,
+            peer,
+            cancel_packet: None,
+            io_timeout: cfg.timeout,
             stmt_cache: BTreeMap::new(),
             stmt_seq: 0,
             cache_enabled: cfg.statement_cache,
@@ -87,10 +153,11 @@ impl Client {
         // Startup packet: length + version + key/value pairs + final NUL.
         let mut body = Vec::new();
         body.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
-        for (k, v) in [
+        let identity = [
             ("user", cfg.user.as_str()),
             ("database", cfg.dbname.as_str()),
-        ] {
+        ];
+        for (k, v) in identity.into_iter().chain(STARTUP_PARAMS) {
             body.extend_from_slice(k.as_bytes());
             body.push(0);
             body.extend_from_slice(v.as_bytes());
@@ -109,7 +176,8 @@ impl Client {
             match tag {
                 b'Z' => return Ok(()),
                 b'E' => return Err(parse_error(&body)),
-                _ => continue, // S (ParameterStatus), K (BackendKeyData), N (Notice)
+                b'K' => self.cancel_packet = Some(cancel_packet(&body)?),
+                _ => continue, // S (ParameterStatus), N (Notice)
             }
         }
     }
@@ -275,27 +343,61 @@ impl Client {
     /// Run one or more statements via the simple query protocol (no params).
     /// Used for `BEGIN`/`COMMIT`/`ROLLBACK` and multi-statement migrations.
     pub fn batch(&mut self, sql: &str) -> Result<(), String> {
+        self.simple_query(sql).map(drop)
+    }
+
+    /// `COMMIT` the open transaction. Unlike `batch("COMMIT")`, this fails
+    /// when the server rolled back instead — which it does, answering with a
+    /// `ROLLBACK` tag and no error, when an earlier statement aborted the
+    /// transaction (even one whose error the caller swallowed).
+    pub fn commit(&mut self) -> Result<(), String> {
+        match self.simple_query("COMMIT")?.as_deref() {
+            Some("ROLLBACK") => Err(TX_ABORTED.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// The session's transaction state as of the last completed exchange.
+    pub fn tx_status(&self) -> TxStatus {
+        self.tx_status
+    }
+
+    /// Whether this connection can serve another caller, rolling back any
+    /// transaction the previous one left open. `false` means discard it: it
+    /// is broken, or still not idle after the rollback.
+    pub fn reset(&mut self) -> bool {
+        if self.broken {
+            return false;
+        }
+        self.tx_status == TxStatus::Idle
+            || (self.batch("ROLLBACK").is_ok() && self.tx_status == TxStatus::Idle)
+    }
+
+    /// Cheap liveness probe: a `SELECT 1` round-trip.
+    pub fn ping(&mut self) -> bool {
+        !self.broken && self.batch("SELECT 1").is_ok()
+    }
+
+    /// The simple query protocol, returning the last `CommandComplete` tag.
+    fn simple_query(&mut self, sql: &str) -> Result<Option<String>, String> {
         let mut msg = sql.as_bytes().to_vec();
         msg.push(0);
         self.send_msg(b'Q', &msg)?;
         let mut err = None;
+        let mut last_tag = None;
         loop {
             let (tag, body) = self.recv()?;
             match tag {
                 b'Z' => break,
                 b'E' => err = Some(parse_error(&body)),
+                b'C' => last_tag = Some(command_tag(&body)),
                 _ => continue,
             }
         }
         match err {
             Some(e) => Err(e),
-            None => Ok(()),
+            None => Ok(last_tag),
         }
-    }
-
-    /// Cheap liveness probe used by the pool before handing out a connection.
-    pub fn ping(&mut self) -> bool {
-        !self.broken && self.batch("SELECT 1").is_ok()
     }
 
     /// Run a `COPY … FROM STDIN` with `data` as the whole stream (text
@@ -370,16 +472,17 @@ impl Client {
     /// entry, and retry once with a fresh `Parse`.
     fn extended(&mut self, sql: &str, params: &[PgValue]) -> Result<(Vec<Json>, u64), String> {
         let (name, need_parse) = self.resolve_statement(sql);
-        match self.extended_once(sql, params, &name, need_parse) {
-            Ok(res) => {
-                // Only commit a freshly-parsed *named* statement to the cache
-                // after it round-trips cleanly (a Parse error must not leave a
-                // phantom entry).
-                if self.cache_enabled && need_parse && !name.is_empty() {
-                    self.stmt_cache.insert(sql.to_string(), name);
-                }
-                Ok(res)
-            }
+        let (result, parsed) = self.extended_once(sql, params, &name, need_parse);
+        // Cache a freshly-parsed *named* statement as soon as the server
+        // confirmed the Parse, whatever Bind/Execute did next: it now lives
+        // server-side for the session, and forgetting it would leak one
+        // statement per failing call (a unique violation, say). A failed
+        // Parse leaves nothing behind, so nothing is cached.
+        if parsed && !name.is_empty() {
+            self.stmt_cache.insert(sql.to_string(), name);
+        }
+        match result {
+            Ok(res) => Ok(res),
             Err(e) => {
                 if !need_parse && !self.broken && e.contains("cached plan") {
                     // Reused a statement the server invalidated: drop it and
@@ -405,13 +508,27 @@ impl Client {
     }
 
     /// One Parse(?)→Bind→Describe→Execute→Sync round-trip against `stmt_name`
-    /// (empty = unnamed), collecting rows and the affected-row count.
+    /// (empty = unnamed), collecting rows and the affected-row count. Also
+    /// reports whether the server answered `ParseComplete`.
     fn extended_once(
         &mut self,
         sql: &str,
         params: &[PgValue],
         stmt_name: &str,
         parse: bool,
+    ) -> (Result<(Vec<Json>, u64), String>, bool) {
+        let mut parsed = false;
+        let result = self.extended_exchange(sql, params, stmt_name, parse, &mut parsed);
+        (result, parsed)
+    }
+
+    fn extended_exchange(
+        &mut self,
+        sql: &str,
+        params: &[PgValue],
+        stmt_name: &str,
+        parse: bool,
+        parsed: &mut bool,
     ) -> Result<(Vec<Json>, u64), String> {
         let mut out = Vec::new();
         let name_bytes = stmt_name.as_bytes();
@@ -474,7 +591,8 @@ impl Client {
                 b'C' => affected = command_tag_count(&body),
                 b'E' => err = Some(parse_error(&body)),
                 b'Z' => break,
-                _ => continue, // 1 ParseComplete, 2 BindComplete, t, n, N, S
+                b'1' => *parsed = true,
+                _ => continue, // 2 BindComplete, t, n, N, S
             }
         }
         match err {
@@ -492,14 +610,40 @@ impl Client {
     }
 
     fn send_raw(&mut self, bytes: &[u8]) -> Result<(), String> {
-        self.write.write_all(bytes).map_err(|e| {
-            self.broken = true;
-            format!("write: {e}")
-        })?;
-        self.write.flush().map_err(|e| {
-            self.broken = true;
-            format!("flush: {e}")
-        })
+        if let Err(e) = self.write.write_all(bytes) {
+            return Err(self.io_failed("write", &e));
+        }
+        self.write.flush().map_err(|e| self.io_failed("flush", &e))
+    }
+
+    /// Mark the connection broken after an I/O error. A timeout leaves the
+    /// server still running the statement — closing our socket does not stop
+    /// it — so ask the server to cancel it over a fresh socket first.
+    fn io_failed(&mut self, what: &str, e: &io::Error) -> String {
+        self.broken = true;
+        if !matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ) {
+            return format!("{what}: {e}");
+        }
+        match self.send_cancel() {
+            Ok(()) => format!("{what}: {e}; cancel request sent, connection discarded"),
+            Err(c) => format!("{what}: {e}; cancel request failed ({c}), connection discarded"),
+        }
+    }
+
+    /// Deliver a `CancelRequest` for this session's running statement.
+    fn send_cancel(&self) -> Result<(), String> {
+        let packet = self
+            .cancel_packet
+            .as_deref()
+            .ok_or("server sent no BackendKeyData")?;
+        let timeout = self.io_timeout.unwrap_or(CANCEL_CONNECT_TIMEOUT);
+        let mut sock =
+            TcpStream::connect_timeout(&self.peer, timeout).map_err(|e| e.to_string())?;
+        sock.set_write_timeout(Some(timeout)).ok();
+        sock.write_all(packet).map_err(|e| e.to_string())
     }
 
     /// Write a tagged message: 1 type byte + i32 length (self-inclusive) + body.
@@ -514,10 +658,9 @@ impl Client {
     /// Read one tagged message: returns `(type, body)`.
     pub(crate) fn recv(&mut self) -> Result<(u8, Vec<u8>), String> {
         let mut header = [0u8; 5];
-        self.read.read_exact(&mut header).map_err(|e| {
-            self.broken = true;
-            format!("read header: {e}")
-        })?;
+        if let Err(e) = self.read.read_exact(&mut header) {
+            return Err(self.io_failed("read header", &e));
+        }
         let raw = be_i32(&header, 1);
         let Some(body_len) = usize::try_from(raw)
             .ok()
@@ -531,18 +674,26 @@ impl Client {
         // header up front: a frame that claims a gigabyte and then stalls must
         // not cost a gigabyte.
         let mut body = Vec::with_capacity(body_len.min(RECV_PREALLOC_MAX));
-        let got = (&mut self.read)
+        let got = match (&mut self.read)
             .take(body_len as u64)
             .read_to_end(&mut body)
-            .map_err(|e| {
-                self.broken = true;
-                format!("read body: {e}")
-            })?;
+        {
+            Ok(got) => got,
+            Err(e) => return Err(self.io_failed("read body", &e)),
+        };
         if got != body_len {
             self.broken = true;
             return Err(format!(
                 "read body: connection closed after {got} of {body_len} bytes"
             ));
+        }
+        if header[0] == b'Z' {
+            let status = body.first().copied().and_then(TxStatus::from_byte);
+            let Some(status) = status else {
+                self.broken = true;
+                return Err("invalid ReadyForQuery transaction status".into());
+            };
+            self.tx_status = status;
         }
         Ok((header[0], body))
     }
@@ -569,6 +720,20 @@ fn pick_statement(
     }
     *seq += 1;
     (format!("sutegi_s{}", seq), true)
+}
+
+/// Build the `CancelRequest` packet for a session from its `BackendKeyData`
+/// body (pid + secret key), so a timeout can send it without parsing.
+fn cancel_packet(key_data: &[u8]) -> Result<Vec<u8>, String> {
+    if !(8..=MAX_BACKEND_KEY_LEN).contains(&key_data.len()) {
+        return Err(format!("invalid BackendKeyData length {}", key_data.len()));
+    }
+    let len = i32::try_from(8 + key_data.len()).map_err(|e| e.to_string())?;
+    let mut packet = Vec::with_capacity(8 + key_data.len());
+    packet.extend_from_slice(&len.to_be_bytes());
+    packet.extend_from_slice(&CANCEL_REQUEST_CODE.to_be_bytes());
+    packet.extend_from_slice(key_data);
+    Ok(packet)
 }
 
 /// Build a tagged frame whose length prefix is filled in after the body.
@@ -707,6 +872,13 @@ fn decode_value(oid: i32, raw: &[u8]) -> Json {
 }
 
 /// CommandComplete tag (e.g. "INSERT 0 3", "UPDATE 2", "SELECT 5") → row count.
+/// A `CommandComplete` body as text (`INSERT 0 1`, `COMMIT`, `ROLLBACK`).
+fn command_tag(body: &[u8]) -> String {
+    String::from_utf8_lossy(body)
+        .trim_end_matches('\0')
+        .to_string()
+}
+
 fn command_tag_count(body: &[u8]) -> u64 {
     let tag = String::from_utf8_lossy(body);
     let tag = tag.trim_end_matches('\0');
@@ -1068,9 +1240,10 @@ mod tests {
     //
     // The handshake reads server bytes before any query runs, so a hostile or
     // MITM'd server reaches it first. `fake_server` accepts one connection,
-    // swallows the startup packet, writes `script` verbatim and half-closes, then records
-    // everything the client sends until it hangs up — so a test can assert
-    // both the outcome and what (e.g. a password) went over the wire.
+    // reads the startup packet, writes `script` verbatim and half-closes, then
+    // records everything the client sent (startup packet first) until it
+    // hangs up — so a test can assert both the outcome and what (e.g. a
+    // password) went over the wire.
 
     use std::net::TcpListener;
     use std::thread::JoinHandle;
@@ -1090,7 +1263,7 @@ mod tests {
             let _ = sock.write_all(&script);
             // End of script: the client sees EOF instead of waiting for more.
             let _ = sock.shutdown(std::net::Shutdown::Write);
-            let mut sent = Vec::new();
+            let mut sent = startup;
             let _ = sock.read_to_end(&mut sent);
             sent
         });
@@ -1247,15 +1420,157 @@ mod tests {
     }
 
     #[test]
-    fn default_policy_still_accepts_trust_and_md5() {
+    fn default_policy_refuses_trust_and_md5() {
         let (cfg, server) = fake_server("", [auth(0, &[]), ready()].concat());
-        drop(Client::connect(&cfg).expect("trust"));
+        let err = connect_err(&cfg);
+        assert!(err.contains("skipped authentication"), "got: {err}");
         server.join().unwrap();
 
         let script = [auth(5, b"salt"), auth(0, &[]), ready()].concat();
         let (cfg, server) = fake_server("", script);
-        drop(Client::connect(&cfg).expect("md5"));
+        let err = connect_err(&cfg);
+        assert!(err.contains("MD5"), "got: {err}");
+        assert!(!contains(&server.join().unwrap(), b"md5"));
+    }
+
+    #[test]
+    fn legacy_servers_need_an_explicit_opt_in() {
+        let (cfg, server) = fake_server("?require_auth=none", [auth(0, &[]), ready()].concat());
+        drop(Client::connect(&cfg).expect("trust, opted in"));
+        server.join().unwrap();
+
+        let script = [auth(5, b"salt"), auth(0, &[]), ready()].concat();
+        let (cfg, server) = fake_server("?require_auth=scram-sha-256,md5", script);
+        drop(Client::connect(&cfg).expect("md5, opted in"));
         assert!(contains(&server.join().unwrap(), b"md5"));
+    }
+
+    #[test]
+    fn startup_pins_encoding_datestyle_and_timezone() {
+        let script = [auth(0, &[]), ready()].concat();
+        let (cfg, server) = fake_server("?require_auth=none", script);
+        drop(Client::connect(&cfg).unwrap());
+        let sent = server.join().unwrap();
+        for pair in [
+            &b"client_encoding\0UTF8\0"[..],
+            b"DateStyle\0ISO, MDY\0",
+            b"TimeZone\0UTC\0",
+        ] {
+            assert!(
+                contains(&sent, pair),
+                "{:?} missing",
+                String::from_utf8_lossy(pair)
+            );
+        }
+    }
+
+    /// A server that completes a trust handshake with `key_data` as its
+    /// `BackendKeyData`, answers each simple query with `replies` in turn,
+    /// then stops answering. Returns what a second connection — the
+    /// `CancelRequest` — sent.
+    fn scripted_session(key_data: &[u8], replies: Vec<Vec<u8>>) -> (Config, JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let key = key_data.to_vec();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut len = [0u8; 4];
+            sock.read_exact(&mut len).unwrap();
+            let mut startup = vec![0u8; i32::from_be_bytes(len) as usize - 4];
+            sock.read_exact(&mut startup).unwrap();
+            sock.write_all(&[auth(0, &[]), msg(b'K', &key), ready()].concat())
+                .unwrap();
+            for reply in replies {
+                let mut header = [0u8; 5];
+                sock.read_exact(&mut header).unwrap();
+                let mut body = vec![0u8; be_i32(&header, 1) as usize - 4];
+                sock.read_exact(&mut body).unwrap();
+                sock.write_all(&reply).unwrap();
+            }
+            // Go silent; the client's read times out and it should dial in
+            // again with a CancelRequest.
+            let (mut cancel, _) = listener.accept().unwrap();
+            cancel
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut packet = Vec::new();
+            let _ = cancel.read_to_end(&mut packet);
+            drop(sock);
+            packet
+        });
+        let mut cfg = Config::from_url(&format!(
+            "postgres://u@127.0.0.1:{port}/db?require_auth=none"
+        ))
+        .unwrap();
+        cfg.timeout = Some(Duration::from_millis(300));
+        (cfg, handle)
+    }
+
+    #[test]
+    fn a_read_timeout_sends_a_cancel_request_and_breaks_the_connection() {
+        let key = [0, 0, 0x30, 0x39, 0xDE, 0xAD, 0xBE, 0xEF]; // pid 12345
+        let (cfg, server) = scripted_session(&key, Vec::new());
+        let mut client = Client::connect(&cfg).unwrap();
+        let err = client.batch("SELECT pg_sleep(60)").unwrap_err();
+        assert!(err.contains("cancel request sent"), "got: {err}");
+        assert!(!client.reset(), "a timed-out connection must not be reused");
+
+        let mut expected = 16i32.to_be_bytes().to_vec();
+        expected.extend_from_slice(&CANCEL_REQUEST_CODE.to_be_bytes());
+        expected.extend_from_slice(&key);
+        assert_eq!(server.join().unwrap(), expected);
+    }
+
+    #[test]
+    fn backend_key_data_of_the_wrong_size_is_refused() {
+        assert!(cancel_packet(&[0; 7]).is_err());
+        assert!(cancel_packet(&[0; MAX_BACKEND_KEY_LEN + 1]).is_err());
+        assert_eq!(cancel_packet(&[0; 8]).unwrap().len(), 16);
+    }
+
+    fn complete(tag: &str) -> Vec<u8> {
+        msg(b'C', format!("{tag}\0").as_bytes())
+    }
+
+    #[test]
+    fn ready_for_query_status_is_tracked_and_commit_checks_the_tag() {
+        let replies = vec![
+            [complete("BEGIN"), msg(b'Z', b"T")].concat(),
+            // An aborted transaction answers COMMIT with a ROLLBACK tag.
+            [msg(b'Z', b"E")].concat(),
+            [complete("ROLLBACK"), msg(b'Z', b"I")].concat(),
+        ];
+        let (cfg, server) = scripted_session(&[0; 8], replies);
+        let mut client = Client::connect(&cfg).unwrap();
+        assert_eq!(client.tx_status(), TxStatus::Idle);
+        client.batch("BEGIN").unwrap();
+        assert_eq!(client.tx_status(), TxStatus::InTransaction);
+        client.batch("SELECT 1/0").unwrap();
+        assert_eq!(client.tx_status(), TxStatus::Failed);
+        let err = client.commit().unwrap_err();
+        assert_eq!(err, TX_ABORTED);
+        assert_eq!(client.tx_status(), TxStatus::Idle);
+        drop(client.batch("x")); // times out; lets the fake server finish
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn an_unknown_ready_for_query_status_breaks_the_connection() {
+        let (cfg, server) = scripted_session(&[0; 8], vec![msg(b'Z', b"?")]);
+        let mut client = Client::connect(&cfg).unwrap();
+        let err = client.batch("SELECT 1").unwrap_err();
+        assert!(err.contains("ReadyForQuery"), "got: {err}");
+        assert!(!client.reset());
+        drop(client);
+        // The client gave up without a timeout, so no cancel arrives; unblock
+        // the fake server's accept.
+        let _ = TcpStream::connect(cfg_addr(&cfg));
+        server.join().unwrap();
+    }
+
+    fn cfg_addr(cfg: &Config) -> (String, u16) {
+        (cfg.host.clone(), cfg.port)
     }
 
     #[test]
