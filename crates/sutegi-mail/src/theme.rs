@@ -261,7 +261,7 @@ impl MailMessage {
         ]);
         let content = templates.render("blocks", &block_ctx)?;
 
-        templates.render(
+        let html = templates.render(
             "layout",
             &Json::obj(vec![
                 ("app_name", Json::str(self.theme.app_name.clone())),
@@ -277,7 +277,8 @@ impl MailMessage {
                 ("content", Json::str(content)),
                 ("theme", self.theme.ctx_fields()),
             ]),
-        )
+        )?;
+        Ok(html)
     }
 
     fn render_text(&self) -> String {

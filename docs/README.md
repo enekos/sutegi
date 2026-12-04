@@ -113,6 +113,7 @@ Long-form guides, maintained by hand and linked from the reference page they ext
 - [Reactive queries](REACTIVE.md)
 - [Realtime: WebSockets, PubSub, Channels, Presence](REALTIME.md)
 - [Full-text + hybrid search](SEARCH.md)
+- [Tracing — OpenTelemetry on std](TRACING.md)
 - [Streaming uploads](UPLOADS.md)
 
 ## Maintaining these docs

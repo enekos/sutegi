@@ -1,0 +1,277 @@
+use crate::error::TemplateError;
+
+pub(crate) enum Tok {
+    Text(String),
+    Interp { expr: String, raw: bool },
+    If(String),
+    ElseIf(String),
+    Else,
+    EndIf,
+    Unless(String),
+    EndUnless,
+    Foreach(String),
+    EndForeach,
+    Forelse(String),
+    Empty,
+    EndForelse,
+    Include(String),
+    Extends(String),
+    Section(String),
+    EndSection,
+    Yield(String),
+    Parent,
+}
+
+pub(crate) struct Lexed {
+    pub(crate) tok: Tok,
+    pub(crate) line: usize,
+}
+
+/// Byte offset → 1-based line, by binary search over the line starts. Keeps
+/// compile linear: counting newlines from the top per token was quadratic.
+struct Lines {
+    starts: Vec<usize>,
+}
+
+impl Lines {
+    fn new(src: &str) -> Lines {
+        let mut starts = vec![0];
+        starts.extend(src.match_indices('\n').map(|(i, _)| i + 1));
+        Lines { starts }
+    }
+
+    fn line(&self, offset: usize) -> usize {
+        self.starts.partition_point(|&s| s <= offset)
+    }
+}
+
+type ArgDirective = (&'static str, fn(String) -> Tok);
+type BareDirective = (&'static str, fn() -> Tok);
+
+/// Directives that take a parenthesised argument. No keyword is a prefix of
+/// another, so the order does not matter.
+const ARG_DIRECTIVES: [ArgDirective; 9] = [
+    ("@if(", Tok::If),
+    ("@elseif(", Tok::ElseIf),
+    ("@unless(", Tok::Unless),
+    ("@foreach(", Tok::Foreach),
+    ("@forelse(", Tok::Forelse),
+    ("@include(", Tok::Include),
+    ("@extends(", Tok::Extends),
+    ("@section(", Tok::Section),
+    ("@yield(", Tok::Yield),
+];
+
+/// Bare directives. A directive only matches when the next character cannot
+/// continue a word, so `@endforeach` never lexes as `@endforelse` and
+/// `@elsewhere` stays text.
+const BARE_DIRECTIVES: [BareDirective; 8] = [
+    ("@endforeach", || Tok::EndForeach),
+    ("@endforelse", || Tok::EndForelse),
+    ("@endunless", || Tok::EndUnless),
+    ("@endsection", || Tok::EndSection),
+    ("@endif", || Tok::EndIf),
+    ("@else", || Tok::Else),
+    ("@empty", || Tok::Empty),
+    ("@parent", || Tok::Parent),
+];
+
+struct Lexer<'s> {
+    src: &'s str,
+    lines: Lines,
+    i: usize,
+    text: String,
+    text_at: usize,
+    toks: Vec<Lexed>,
+}
+
+pub(crate) fn lex(src: &str) -> Result<Vec<Lexed>, TemplateError> {
+    let mut lx = Lexer {
+        src,
+        lines: Lines::new(src),
+        i: 0,
+        text: String::new(),
+        text_at: 0,
+        toks: Vec::new(),
+    };
+    lx.run()?;
+    Ok(lx.toks)
+}
+
+impl Lexer<'_> {
+    fn run(&mut self) -> Result<(), TemplateError> {
+        let src = self.src;
+        while self.i < src.len() {
+            let rest = &src[self.i..];
+            let Some(special) = rest.find(['@', '{']) else {
+                self.push_text(rest);
+                self.i = src.len();
+                break;
+            };
+            self.push_text(&rest[..special]);
+            self.i += special;
+            let rest = &src[self.i..];
+            if rest.starts_with("@@") {
+                self.push_text("@");
+                self.i += 2;
+            } else if rest.starts_with("@{{") {
+                self.push_text("{{");
+                self.i += 3;
+            } else if rest.starts_with("{{--") {
+                self.comment()?;
+            } else if rest.starts_with("{!!") {
+                self.interp("{!!", "!!}", true)?;
+            } else if rest.starts_with("{{") {
+                self.interp("{{", "}}", false)?;
+            } else if !self.directive()? {
+                // A lone `@` or `{`: both are ASCII, so one byte is one char.
+                self.push_text(&rest[..1]);
+                self.i += 1;
+            }
+        }
+        self.flush();
+        Ok(())
+    }
+
+    fn line(&self, offset: usize) -> usize {
+        self.lines.line(offset)
+    }
+
+    fn push_text(&mut self, s: &str) {
+        if self.text.is_empty() {
+            self.text_at = self.i;
+        }
+        self.text.push_str(s);
+    }
+
+    fn flush(&mut self) {
+        if !self.text.is_empty() {
+            let line = self.line(self.text_at);
+            self.toks.push(Lexed {
+                tok: Tok::Text(std::mem::take(&mut self.text)),
+                line,
+            });
+        }
+    }
+
+    fn push(&mut self, tok: Tok, at: usize) {
+        self.flush();
+        let line = self.line(at);
+        self.toks.push(Lexed { tok, line });
+    }
+
+    /// `{{-- … --}}` disappears from the output, newlines and all.
+    fn comment(&mut self) -> Result<(), TemplateError> {
+        let body = &self.src[self.i + 4..];
+        let end = body
+            .find("--}}")
+            .ok_or_else(|| TemplateError::at(self.line(self.i), "unclosed {{-- … --}}"))?;
+        self.i += 4 + end + 4;
+        Ok(())
+    }
+
+    /// One interpolation, escaped `{{ }}` or raw `{!! !!}`, honoring the
+    /// `{{-` / `-}}` whitespace-trim markers.
+    fn interp(&mut self, open: &str, close: &str, raw: bool) -> Result<(), TemplateError> {
+        let start = self.i;
+        let mut body = &self.src[start + open.len()..];
+        let mut open_len = open.len();
+        let trim_left = body.starts_with('-');
+        if trim_left {
+            body = &body[1..];
+            open_len += 1;
+        }
+        let end = body.find(close).ok_or_else(|| {
+            TemplateError::at(self.line(start), format!("unclosed {open} … {close}"))
+        })?;
+        let expr = &body[..end];
+        let (expr, trim_right) = match expr.strip_suffix('-') {
+            Some(e) => (e, true),
+            None => (expr, false),
+        };
+        if trim_left {
+            let kept = self.text.trim_end().len();
+            self.text.truncate(kept);
+        }
+        self.push(
+            Tok::Interp {
+                expr: expr.trim().to_string(),
+                raw,
+            },
+            start,
+        );
+        self.i = start + open_len + end + close.len();
+        if trim_right {
+            let rest = &self.src[self.i..];
+            self.i += rest.len() - rest.trim_start().len();
+        }
+        Ok(())
+    }
+
+    /// Lex a `@directive` at the cursor. `Ok(false)` means the `@` is literal
+    /// text (`email@example.com`, `@media`).
+    fn directive(&mut self) -> Result<bool, TemplateError> {
+        let at = self.i;
+        let rest = &self.src[at..];
+        for (kw, make) in ARG_DIRECTIVES {
+            if let Some(after) = rest.strip_prefix(kw) {
+                let len = matching_paren(after)
+                    .ok_or_else(|| TemplateError::at(self.line(at), format!("unclosed {kw}…)")))?;
+                let arg = after[..len].trim().to_string();
+                self.push(make(arg), at);
+                self.i = at + kw.len() + len + 1;
+                return Ok(true);
+            }
+        }
+        for (kw, make) in BARE_DIRECTIVES {
+            if let Some(after) = rest.strip_prefix(kw)
+                && !after.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            {
+                self.push(make(), at);
+                self.i = at + kw.len();
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Byte length up to the `)` that closes an already-opened paren, honoring
+/// nesting (`@if(!(a == b))`) and quoted literals (`@if(a == "x)")`).
+fn matching_paren(s: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut quote: Option<char> = None;
+    for (i, c) in s.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_are_one_based_and_count_newlines_before_the_offset() {
+        let l = Lines::new("a\nbc\n\nd");
+        assert_eq!(l.line(0), 1);
+        assert_eq!(l.line(1), 1);
+        assert_eq!(l.line(2), 2);
+        assert_eq!(l.line(5), 3);
+        assert_eq!(l.line(6), 4);
+    }
+}

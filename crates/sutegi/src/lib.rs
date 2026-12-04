@@ -15,7 +15,7 @@
 //! | `events`   | sutegi-events (+ orm) | event sourcing: append-only event store, aggregates, projections |
 //! | `session`  | sutegi-session  | signed-cookie sessions (HMAC-SHA256) + CSRF tokens |
 //! | `auth`     | sutegi-auth (+ session/orm) | the user system: passwords, Users, guards, API tokens, remember-me, login throttling |
-//! | `template` | sutegi-template | Blade-style template engine (`{{ }}`, `@if`, `@foreach`, `@include`) |
+//! | `template` | sutegi-template | Blade-style template engine (`{{ }}`, `@if`, `@foreach`, `@include`, `@extends`) |
 //! | `mail`     | sutegi-mail (+ template) | Email builder, themed messages, Transport seam, smtp/sendmail/log drivers |
 //! | `auth-mail` | + sutegi-auth/mail | email-verification + password-reset flows |
 //! | `storage`  | sutegi-storage (pure std) | file storage: local fs, S3/R2 objects, presigned URLs |
