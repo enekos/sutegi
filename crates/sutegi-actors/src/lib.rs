@@ -42,12 +42,13 @@
 mod supervisor;
 
 pub use supervisor::{
-    ChildSpec, Restart, Strategy, Supervisor, SupervisorHandle, SupervisorState, SupervisorStatus,
+    ChildSpec, Restart, StartError, Strategy, Supervisor, SupervisorHandle, SupervisorState,
+    SupervisorStatus,
 };
 
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -171,6 +172,25 @@ impl Shared {
         self.mailbox_cap
     }
 
+    /// Reserve one mailbox slot in the gauge before sending, so it never
+    /// lags the channel (the actor may dequeue — and release — before
+    /// `try_send` even returns) and never reads past capacity.
+    fn mailbox_reserve(&self) -> bool {
+        self.mailbox_len
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < self.mailbox_cap).then_some(n + 1)
+            })
+            .is_ok()
+    }
+
+    /// Release one slot. Saturating: a supervisor restart resets the gauge
+    /// while a stale-generation `tell` may still be backing out.
+    fn mailbox_release(&self) {
+        let _ = self
+            .mailbox_len
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+    }
+
     fn finish(&self, reason: &ExitReason) {
         match reason {
             ExitReason::Stopped => self.status.store(STATUS_STOPPED, Ordering::Relaxed),
@@ -246,10 +266,11 @@ impl Opts {
         self
     }
 
-    /// Mailbox capacity (default 1024). `tell` against a full mailbox
-    /// returns [`TellError::Full`] immediately — backpressure is explicit.
+    /// Mailbox capacity (default 1024, minimum 1). `tell` against a full
+    /// mailbox returns [`TellError::Full`] immediately — backpressure is
+    /// explicit.
     pub fn mailbox(mut self, cap: usize) -> Opts {
-        self.mailbox = cap;
+        self.mailbox = cap.max(1);
         self
     }
 
@@ -265,6 +286,9 @@ impl Opts {
 pub struct ActorRef<M> {
     tx: SyncSender<Envelope<M>>,
     shared: Arc<Shared>,
+    /// Out-of-band stop request for this generation, so `stop` never waits
+    /// for mailbox space.
+    stop: Arc<AtomicBool>,
 }
 
 impl<M> Clone for ActorRef<M> {
@@ -272,6 +296,7 @@ impl<M> Clone for ActorRef<M> {
         ActorRef {
             tx: self.tx.clone(),
             shared: Arc::clone(&self.shared),
+            stop: Arc::clone(&self.stop),
         }
     }
 }
@@ -312,13 +337,18 @@ impl<R> ReplyTo<R> {
 impl<M: Send + 'static> ActorRef<M> {
     /// Cast a message (fire-and-forget, in mailbox order).
     pub fn tell(&self, msg: M) -> Result<(), TellError> {
+        if !self.shared.mailbox_reserve() {
+            return Err(TellError::Full);
+        }
         match self.tx.try_send(Envelope::Msg(msg)) {
-            Ok(()) => {
-                self.shared.mailbox_len.fetch_add(1, Ordering::Relaxed);
-                Ok(())
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.shared.mailbox_release();
+                Err(match err {
+                    TrySendError::Full(_) => TellError::Full,
+                    TrySendError::Disconnected(_) => TellError::Dead,
+                })
             }
-            Err(TrySendError::Full(_)) => Err(TellError::Full),
-            Err(TrySendError::Disconnected(_)) => Err(TellError::Dead),
         }
     }
 
@@ -337,10 +367,16 @@ impl<M: Send + 'static> ActorRef<M> {
         rx.recv_timeout(timeout).map_err(|_| AskError::Timeout)
     }
 
-    /// Ask the actor to stop. Queued behind pending messages, so it drains
-    /// first; messages told after this may never be processed.
+    /// Ask the actor to stop. Never blocks — safe from inside the actor's
+    /// own `handle`, even with a full mailbox. Messages already queued are
+    /// drained first (at most one mailbox-worth); messages told after this
+    /// may never be processed.
     pub fn stop(&self) {
-        let _ = self.tx.send(Envelope::Stop);
+        self.stop.store(true, Ordering::Release);
+        // Best-effort wake for an idle actor blocked in `recv`. `Full` means
+        // it has work and will see the flag after its current message;
+        // `Disconnected` means it is already gone.
+        let _ = self.tx.try_send(Envelope::Stop);
     }
 
     /// True while the actor's thread is alive.
@@ -366,22 +402,20 @@ pub fn spawn<A: Actor>(actor: A) -> ActorRef<A::Msg> {
     spawn_opts(actor, Opts::default())
 }
 
-/// Spawn an unsupervised actor with explicit [`Opts`].
+/// Spawn an unsupervised actor with explicit [`Opts`]. A registered actor
+/// leaves the registry when its thread exits — nothing restarts it, so its
+/// entry would otherwise be a leak.
 pub fn spawn_opts<A: Actor>(actor: A, opts: Opts) -> ActorRef<A::Msg> {
-    let (aref, _join) = spawn_inner(actor, &opts, None);
-    if let Some(registry) = &opts.registry {
-        registry.register(Arc::clone(&aref.shared));
-    }
+    let shared = Arc::new(Shared::new(opts.name, opts.mailbox));
+    // Register before the thread exists, so an instant exit can't race the
+    // insert and leave a dead entry behind.
+    let sink = opts.registry.map(|registry| {
+        registry.register(Arc::clone(&shared));
+        let sink: ExitSink = Arc::new(move |exit: Exit| registry.unregister(exit.id));
+        sink
+    });
+    let (aref, _join) = spawn_on_shared(actor, shared, opts.mailbox, 0, sink);
     aref
-}
-
-pub(crate) fn spawn_inner<A: Actor>(
-    actor: A,
-    opts: &Opts,
-    sink: Option<ExitSink>,
-) -> (ActorRef<A::Msg>, JoinHandle<()>) {
-    let shared = Arc::new(Shared::new(opts.name.clone(), opts.mailbox));
-    spawn_on_shared(actor, shared, opts.mailbox, 0, sink)
 }
 
 /// Spawn an actor thread on a caller-provided [`Shared`] (supervisor restart
@@ -394,12 +428,15 @@ pub(crate) fn spawn_on_shared<A: Actor>(
     sink: Option<ExitSink>,
 ) -> (ActorRef<A::Msg>, JoinHandle<()>) {
     let (tx, rx) = mpsc::sync_channel(mailbox);
+    let stop = Arc::new(AtomicBool::new(false));
     let aref = ActorRef {
         tx,
         shared: Arc::clone(&shared),
+        stop: Arc::clone(&stop),
     };
     let id = shared.id;
-    let join = std::thread::spawn(move || run_actor(id, generation, &mut actor, rx, shared, sink));
+    let join =
+        std::thread::spawn(move || run_actor(id, generation, &mut actor, &rx, &stop, shared, sink));
     (aref, join)
 }
 
@@ -407,25 +444,14 @@ fn run_actor<A: Actor>(
     id: u64,
     generation: u64,
     actor: &mut A,
-    rx: Receiver<Envelope<A::Msg>>,
+    rx: &Receiver<Envelope<A::Msg>>,
+    stop: &AtomicBool,
     shared: Arc<Shared>,
     sink: Option<ExitSink>,
 ) {
     let reason = match catch_unwind(AssertUnwindSafe(|| actor.started())) {
         Err(panic) => ExitReason::Crashed(panic_message(&panic)),
-        Ok(()) => loop {
-            match rx.recv() {
-                Ok(Envelope::Stop) => break ExitReason::Stopped,
-                Ok(Envelope::Msg(msg)) => {
-                    shared.mailbox_len.fetch_sub(1, Ordering::Relaxed);
-                    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| actor.handle(msg))) {
-                        break ExitReason::Crashed(panic_message(&panic));
-                    }
-                }
-                // Every ActorRef dropped: close up shop.
-                Err(_) => break ExitReason::Stopped,
-            }
-        },
+        Ok(()) => serve(actor, rx, stop, &shared),
     };
     shared.finish(&reason);
     let _ = catch_unwind(AssertUnwindSafe(|| actor.stopped(&reason)));
@@ -435,6 +461,41 @@ fn run_actor<A: Actor>(
             generation,
             reason,
         });
+    }
+}
+
+/// The message loop. Once a stop is requested, what is already queued is
+/// drained without blocking — bounded by one mailbox-worth, so producers
+/// that keep telling can't keep a stopped actor alive.
+fn serve<A: Actor>(
+    actor: &mut A,
+    rx: &Receiver<Envelope<A::Msg>>,
+    stop: &AtomicBool,
+    shared: &Shared,
+) -> ExitReason {
+    let mut drain: Option<usize> = None;
+    loop {
+        if drain.is_none() && stop.load(Ordering::Acquire) {
+            drain = Some(shared.mailbox_cap);
+        }
+        let next = match &mut drain {
+            None => rx.recv().ok(),
+            Some(0) => None,
+            Some(left) => {
+                *left -= 1;
+                rx.try_recv().ok()
+            }
+        };
+        match next {
+            // Stopped, drained, or every ActorRef dropped: close up shop.
+            None | Some(Envelope::Stop) => return ExitReason::Stopped,
+            Some(Envelope::Msg(msg)) => {
+                shared.mailbox_release();
+                if let Err(panic) = catch_unwind(AssertUnwindSafe(|| actor.handle(msg))) {
+                    return ExitReason::Crashed(panic_message(&panic));
+                }
+            }
+        }
     }
 }
 
@@ -475,6 +536,10 @@ impl Registry {
 
     pub(crate) fn register(&self, shared: Arc<Shared>) {
         self.inner.lock().unwrap().insert(shared.id, shared);
+    }
+
+    fn unregister(&self, id: u64) {
+        self.inner.lock().unwrap().remove(&id);
     }
 
     /// Snapshot every registered actor, ordered by id (spawn order).
@@ -641,19 +706,86 @@ mod tests {
             Opts::new().name("dropped").registry(&registry),
         );
         let id = c.id();
+        assert!(registry.snapshot().iter().any(|s| s.id == id));
         drop(c);
-        let mut state = ActorState::Running;
+        let mut gone = false;
         for _ in 0..100 {
-            let snap = registry.snapshot();
-            match snap.iter().find(|s| s.id == id) {
-                Some(s) if s.state == ActorState::Stopped => {
-                    state = ActorState::Stopped;
-                    break;
+            if registry.snapshot().iter().all(|s| s.id != id) {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(gone, "a dead unsupervised actor leaves the registry");
+    }
+
+    #[test]
+    fn stop_never_blocks_even_on_a_full_mailbox_from_inside_handle() {
+        enum SelfStop {
+            Hold(ActorRef<SelfStop>, std_mpsc::Receiver<()>),
+            Fill,
+        }
+        struct Stopper {
+            done: std_mpsc::Sender<()>,
+        }
+        impl Actor for Stopper {
+            type Msg = SelfStop;
+            fn handle(&mut self, msg: SelfStop) {
+                if let SelfStop::Hold(me, gate) = msg {
+                    gate.recv().unwrap();
+                    me.stop();
+                    let _ = self.done.send(());
                 }
-                _ => std::thread::sleep(Duration::from_millis(10)),
             }
         }
-        assert_eq!(state, ActorState::Stopped);
+        let (done_tx, done_rx) = std_mpsc::channel();
+        let (gate_tx, gate_rx) = std_mpsc::channel();
+        let a = spawn_opts(Stopper { done: done_tx }, Opts::new().mailbox(1));
+        a.tell(SelfStop::Hold(a.clone(), gate_rx)).unwrap();
+        let mut filled = false;
+        for _ in 0..200 {
+            if a.tell(SelfStop::Fill).is_ok() {
+                filled = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(filled);
+        assert_eq!(a.tell(SelfStop::Fill), Err(TellError::Full));
+        let started = std::time::Instant::now();
+        a.stop();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        gate_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("self-stop with a full mailbox returned");
+        for _ in 0..200 {
+            if !a.is_alive() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(a.status().state, ActorState::Stopped);
+    }
+
+    #[test]
+    fn mailbox_len_never_exceeds_capacity() {
+        let c = spawn_opts(Counter { n: 0 }, Opts::new().mailbox(4));
+        let probe = c.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let sampler = std::thread::spawn(move || {
+            let mut worst = 0;
+            while !stop2.load(Ordering::Relaxed) {
+                worst = worst.max(probe.status().mailbox_len);
+            }
+            worst
+        });
+        for _ in 0..200_000 {
+            let _ = c.tell(Msg::Bump);
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(sampler.join().unwrap() <= 4);
     }
 
     #[test]

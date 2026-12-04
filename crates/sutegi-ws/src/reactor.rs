@@ -62,6 +62,10 @@ const FRAMES_PER_WAKE: usize = 256;
 /// Floor the inbound buffer keeps after a burst drains — enough to hold the
 /// next few frames without reallocating, without pinning a large spike.
 const RBUF_FLOOR: usize = 16 * 1024;
+/// Largest frame header: 2 bytes + 8-byte extended length + 4-byte mask.
+/// `max_frame + MAX_FRAME_HEADER` is the hard cap on a connection's inbound
+/// buffer — always enough for the next whole frame, never more.
+const MAX_FRAME_HEADER: usize = 14;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -292,6 +296,11 @@ impl Conn {
 
     pub fn is_closed(&self) -> bool {
         self.budget.closed.load(Ordering::Acquire) || self.shard.lifecycle.phase() == Phase::Stopped
+    }
+
+    /// The lifecycle of the runtime that owns this connection.
+    pub(crate) fn lifecycle(&self) -> &Lifecycle {
+        &self.shard.lifecycle
     }
 
     pub fn buffered_bytes(&self) -> usize {
@@ -719,9 +728,16 @@ struct ConnState {
     budget: Arc<ConnBudget>,
     stream: TcpStream,
     id: u64,
-    /// Unparsed inbound bytes (bounded: frames are refused from their length
-    /// field, and reads are quantum-capped per loop).
+    /// Unparsed inbound bytes. Hard-capped at `max_frame + MAX_FRAME_HEADER`
+    /// (past the adopt leftover): reads stop at the cap until the parser
+    /// catches up, and TCP backpressure holds the rest in the kernel.
     rbuf: Vec<u8>,
+    /// Inbound is no longer parsed — framing was lost to a protocol error,
+    /// or the peer already sent its close. Reads are drained (to see FIN)
+    /// and dropped; nothing is buffered.
+    discard: bool,
+    /// Already queued on `pending_parse`, so it is queued at most once.
+    parked: bool,
     /// In-flight fragmented message: (type, bytes so far).
     assembly: Option<(Opcode, Vec<u8>)>,
     out: VecDeque<OutBuf>,
@@ -818,6 +834,10 @@ impl Shard {
             if !self.pending_parse.is_empty() {
                 let todo = std::mem::take(&mut self.pending_parse);
                 for token in todo {
+                    if let Some(state) = self.slab.get_mut(token as usize).and_then(Option::as_mut)
+                    {
+                        state.parked = false;
+                    }
                     self.parse_frames(token);
                 }
             }
@@ -925,6 +945,8 @@ impl Shard {
             stream,
             id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
             rbuf: leftover,
+            discard: false,
+            parked: false,
             assembly: None,
             out: VecDeque::new(),
             out_bytes: 0,
@@ -952,6 +974,7 @@ impl Shard {
         if t >= self.slab.len() || self.slab[t].is_none() {
             return; // already removed this iteration
         }
+        let cap = self.cfg.max_frame.saturating_add(MAX_FRAME_HEADER);
         let mut read_total = 0usize;
         let mut eof = false;
         loop {
@@ -959,10 +982,27 @@ impl Shard {
                 Some(s) => s,
                 None => return,
             };
-            match (&state.stream).read(&mut self.scratch) {
+            // A full buffer is always parked on `pending_parse` (a buffer
+            // this size holds a whole frame or a decode error), so leaving
+            // the bytes in the kernel cannot stall the connection.
+            let room = if state.discard {
+                self.scratch.len()
+            } else {
+                cap.saturating_sub(state.rbuf.len()).min(self.scratch.len())
+            };
+            if room == 0 {
+                break;
+            }
+            match (&state.stream).read(&mut self.scratch[..room]) {
                 Ok(0) => {
                     eof = true;
                     break;
+                }
+                Ok(n) if state.discard => {
+                    read_total += n;
+                    if read_total >= READ_QUANTUM {
+                        break;
+                    }
                 }
                 Ok(n) => {
                     state.rbuf.extend_from_slice(&self.scratch[..n]);
@@ -1005,6 +1045,10 @@ impl Shard {
                 Some(s) => s,
                 None => return, // removed by a handler mid-loop
             };
+            if state.discard {
+                state.rbuf = Vec::new();
+                return;
+            }
             if frames >= FRAMES_PER_WAKE {
                 more = consumed < state.rbuf.len();
                 break;
@@ -1018,7 +1062,7 @@ impl Shard {
                 }
                 Err(err) => {
                     self.protocol_error(token, err);
-                    return; // rbuf is dead along with the connection state
+                    return; // framing is lost: protocol_error dropped rbuf
                 }
             }
         }
@@ -1031,7 +1075,8 @@ impl Shard {
             if state.rbuf.len() < RBUF_FLOOR && state.rbuf.capacity() > RBUF_FLOOR {
                 state.rbuf.shrink_to(RBUF_FLOOR);
             }
-            if more {
+            if more && !state.parked {
+                state.parked = true;
                 self.pending_parse.push(token);
             }
         }
@@ -1041,8 +1086,11 @@ impl Shard {
         let t = token as usize;
         match frame.opcode {
             Opcode::Ping => {
-                let pong = Arc::new(encode_frame(Opcode::Pong, &frame.payload, true));
-                self.enqueue(token, pong);
+                // RFC 6455 §5.5.1: nothing follows our Close frame.
+                if self.slab[t].as_ref().is_some_and(|s| s.closing.is_none()) {
+                    let pong = Arc::new(encode_frame(Opcode::Pong, &frame.payload, true));
+                    self.enqueue(token, pong);
+                }
             }
             Opcode::Pong => {
                 if let Some(state) = self.slab[t].as_mut() {
@@ -1062,6 +1110,8 @@ impl Shard {
                         if let Some(state) = self.slab[t].as_mut() {
                             state.closing = Some((Instant::now() + CLOSE_GRACE, code));
                             state.peer_closed = true;
+                            // The peer may send nothing after its Close.
+                            state.discard = true;
                         }
                         let echo = Arc::new(encode_close(code, ""));
                         self.enqueue(token, echo);
@@ -1079,6 +1129,10 @@ impl Shard {
                 }
                 if state.assembly.is_some() {
                     self.protocol_error(token, ProtocolError::BadFragmentation);
+                    return;
+                }
+                if frame.payload.len() > self.cfg.max_message {
+                    self.protocol_error(token, ProtocolError::TooBig);
                     return;
                 }
                 if frame.fin {
@@ -1136,10 +1190,16 @@ impl Shard {
         }
     }
 
-    /// Send a close frame for a violation and stop reading from the peer.
+    /// Send a close frame for a violation and stop parsing the peer: after
+    /// a violation the byte stream can't be trusted to frame a Close, so
+    /// inbound is discarded until FIN or the close grace expires.
     fn protocol_error(&mut self, token: u32, err: ProtocolError) {
         let code = err.close_code();
         self.begin_close(token, code, "");
+        if let Some(state) = self.slab[token as usize].as_mut() {
+            state.discard = true;
+            state.rbuf = Vec::new();
+        }
     }
 
     /// Server-initiated close: send the frame, then wait (bounded) for the
@@ -1243,8 +1303,8 @@ impl Shard {
         }
     }
 
-    /// Tear down a connection: close the fd (which deregisters it), free the
-    /// slot, and notify `on_close`.
+    /// Tear down a connection: deregister and close the fd, free the slot,
+    /// and notify `on_close`.
     fn remove(&mut self, token: u32, code: u16) {
         let t = token as usize;
         let Some(state) = self.slab[t].take() else {
@@ -1260,8 +1320,11 @@ impl Shard {
             shard: Arc::clone(&self.shared),
         };
         self.free.push(token);
+        // Explicit: an fd duplicated elsewhere (the HTTP side's read clone)
+        // would otherwise keep epoll firing this token for the next occupant.
+        // Failure only means it was never registered or is already gone.
         let _ = self.poller.del(state.stream.as_fd());
-        drop(state.stream); // close(2): kqueue/epoll deregister with the fd
+        drop(state.stream);
         self.admission.release(state.peer.as_deref());
         if let Some(on_close) = &state.handlers.on_close {
             let _ =
@@ -1347,5 +1410,149 @@ pub struct WsStats {
 impl Drop for WsRuntime {
     fn drop(&mut self) {
         self.lifecycle.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use sutegi_http::Method;
+
+    const MAX_FRAME: usize = 1024;
+
+    fn shard() -> Shard {
+        let shared = Arc::new(ShardShared {
+            inbox: Mutex::new(Inbox::default()),
+            pipe: WakePipe::new().unwrap(),
+            wake_pending: AtomicBool::new(false),
+            max_commands: 64,
+            max_bytes: 1 << 20,
+            max_buffered: 1 << 20,
+            rejected: AtomicUsize::new(0),
+            lifecycle: Lifecycle::new(),
+        });
+        let cfg = WsConfig {
+            shards: 1,
+            max_frame: MAX_FRAME,
+            max_message: MAX_FRAME,
+            raise_nofile: false,
+            ..WsConfig::default()
+        };
+        Shard {
+            shared,
+            poller: Poller::new().unwrap(),
+            slab: Vec::new(),
+            free: Vec::new(),
+            pending_parse: Vec::new(),
+            cfg,
+            admission: Arc::new(Admission {
+                total: AtomicUsize::new(1),
+                max_total: 16,
+                per_ip: Mutex::new(HashMap::new()),
+                max_per_ip: 0,
+            }),
+            last_sweep: Instant::now(),
+            scratch: vec![0u8; 64 * 1024],
+        }
+    }
+
+    /// Adopt one server socket into a hand-driven shard; returns the client.
+    fn adopt_one(shard: &mut Shard) -> TcpStream {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        shard.adopt(AdoptData {
+            stream: server,
+            leftover: Vec::new(),
+            handlers: Arc::new(Handlers::default()),
+            req: Request {
+                method: Method::Get,
+                path: "/ws".into(),
+                query: String::new(),
+                version: "HTTP/1.1".into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                peer: None,
+            },
+            ip: None,
+        });
+        client.set_nonblocking(true).unwrap();
+        client
+    }
+
+    fn masked(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() <= 125);
+        let mut out = vec![0x80 | opcode, 0x80 | payload.len() as u8, 0, 0, 0, 0];
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// Push `total` bytes of `pattern` at the server, letting the shard read
+    /// between writes, and report the largest inbound buffer it ever held.
+    fn pump(shard: &mut Shard, client: &mut TcpStream, pattern: &[u8], total: usize) -> usize {
+        let chunk: Vec<u8> = pattern.iter().copied().cycle().take(64 * 1024).collect();
+        let mut sent = 0;
+        let mut worst = 0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sent < total && Instant::now() < deadline {
+            match client.write(&chunk) {
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+            shard.handle_readable(0);
+            let Some(state) = shard.slab.first().and_then(Option::as_ref) else {
+                break;
+            };
+            worst = worst.max(state.rbuf.len());
+        }
+        worst
+    }
+
+    #[test]
+    fn inbound_buffer_is_discarded_after_a_protocol_error() {
+        let mut shard = shard();
+        let mut client = adopt_one(&mut shard);
+        // An unmasked frame is a framing error: nothing after it can be parsed.
+        client.write_all(&[0x82, 0x05]).unwrap();
+        let worst = pump(&mut shard, &mut client, b"garbage!", 4 << 20);
+        let state = shard.slab[0].as_ref().expect("still in close grace");
+        assert!(state.closing.is_some());
+        assert!(
+            worst <= MAX_FRAME + MAX_FRAME_HEADER,
+            "rbuf grew to {worst}"
+        );
+        assert_eq!(state.rbuf.len(), 0);
+    }
+
+    #[test]
+    fn inbound_buffer_stays_capped_under_a_tiny_frame_flood() {
+        let mut shard = shard();
+        let mut client = adopt_one(&mut shard);
+        let worst = pump(&mut shard, &mut client, &masked(0xA, b""), 4 << 20);
+        assert!(shard.slab[0].is_some());
+        assert!(
+            worst <= MAX_FRAME + MAX_FRAME_HEADER,
+            "rbuf grew to {worst}"
+        );
+    }
+
+    #[test]
+    fn close_handshake_still_completes_while_draining() {
+        let mut shard = shard();
+        let mut client = adopt_one(&mut shard);
+        shard.begin_close(0, 1001, "bye");
+        let mut wire = Vec::new();
+        for _ in 0..64 {
+            wire.extend_from_slice(&masked(0x2, b"late data"));
+        }
+        wire.extend_from_slice(&masked(0x8, &1001u16.to_be_bytes()));
+        client.write_all(&wire).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shard.slab[0].is_some() {
+            assert!(Instant::now() < deadline, "peer close never seen");
+            shard.handle_readable(0);
+        }
     }
 }

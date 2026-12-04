@@ -1,14 +1,16 @@
 //! OTP-style supervision: restart policies, strategies, and intensity caps.
 
 use std::collections::VecDeque;
+use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::mpsc::{self, Sender, SyncSender};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::{
-    Actor, ActorRef, ActorStatus, Envelope, Exit, ExitReason, ExitSink, Registry, Shared,
+    Actor, ActorRef, ActorStatus, Exit, ExitReason, ExitSink, Registry, Shared, panic_message,
     spawn_on_shared,
 };
 
@@ -36,11 +38,12 @@ pub enum Strategy {
     OneForAll,
 }
 
-type ErasedTx = Arc<dyn std::any::Any + Send + Sync>;
+/// The current generation's `ActorRef<M>`, type-erased.
+type ErasedRef = Arc<dyn std::any::Any + Send + Sync>;
 type StopFn = Box<dyn Fn() + Send + 'static>;
-type StartFn = Box<
-    dyn FnMut(Arc<Shared>, u64, ExitSink) -> (ErasedTx, StopFn, JoinHandle<()>) + Send + 'static,
->;
+/// A started generation, or the factory's panic message.
+type Started = Result<(ErasedRef, StopFn, JoinHandle<()>), String>;
+type StartFn = Box<dyn FnMut(Arc<Shared>, u64, ExitSink) -> Started + Send + 'static>;
 
 /// A child template: how to build it, when to restart it. Built via
 /// [`ChildSpec::new`] + the `restart` / `backoff` / `mailbox` modifiers.
@@ -65,14 +68,15 @@ impl ChildSpec {
             mailbox: 1024,
             start: Box::new(move |shared, generation, sink| {
                 let mailbox = shared.mailbox_cap();
-                let actor = factory();
+                // A panicking factory is a crash like any other, not the
+                // supervisor's death.
+                let actor = catch_unwind(AssertUnwindSafe(&mut factory))
+                    .map_err(|panic| panic_message(&panic))?;
                 let (aref, join) = spawn_on_shared(actor, shared, mailbox, generation, Some(sink));
-                let stop_tx = aref.tx.clone();
-                let stop: StopFn = Box::new(move || {
-                    let _ = stop_tx.send(Envelope::Stop);
-                });
-                let erased: ErasedTx = Arc::new(aref.tx);
-                (erased, stop, join)
+                let stopper = aref.clone();
+                let stop: StopFn = Box::new(move || stopper.stop());
+                let erased: ErasedRef = Arc::new(aref);
+                Ok((erased, stop, join))
             }),
         }
     }
@@ -91,18 +95,18 @@ impl ChildSpec {
         self
     }
 
-    /// Mailbox capacity for this child (default 1024).
+    /// Mailbox capacity for this child (default 1024, minimum 1).
     pub fn mailbox(mut self, cap: usize) -> ChildSpec {
-        self.mailbox = cap;
+        self.mailbox = cap.max(1);
         self
     }
 }
 
 /// The stable identity of one child: shared state survives restarts, the
-/// mailbox sender is swapped on every generation.
+/// current generation's ref is swapped on every start.
 struct ChildEntry {
     shared: Arc<Shared>,
-    tx: Mutex<Option<ErasedTx>>,
+    tx: Mutex<Option<ErasedRef>>,
 }
 
 struct Child {
@@ -116,20 +120,29 @@ struct Child {
 
 impl Child {
     /// (Re)start this child: fresh actor from the factory, same Shared (so
-    /// restart counts accumulate in the registry).
-    fn start(&mut self, sink: &ExitSink) {
+    /// restart counts accumulate in the registry). A factory panic is
+    /// recorded as this generation's crash and returned.
+    fn start(&mut self, sink: &ExitSink) -> Result<(), String> {
         if self.generation > 0 {
             self.entry.shared.reset_for_restart();
         }
         self.generation += 1;
-        let (tx, stop, join) = (self.spec.start)(
+        match (self.spec.start)(
             Arc::clone(&self.entry.shared),
             self.generation,
             sink.clone(),
-        );
-        *self.entry.tx.lock().unwrap() = Some(tx);
-        self.stop = Some(stop);
-        self.join = Some(join);
+        ) {
+            Ok((tx, stop, join)) => {
+                *self.entry.tx.lock().unwrap() = Some(tx);
+                self.stop = Some(stop);
+                self.join = Some(join);
+                Ok(())
+            }
+            Err(msg) => {
+                self.entry.shared.finish(&ExitReason::Crashed(msg.clone()));
+                Err(msg)
+            }
+        }
     }
 
     /// Ask the child to stop and wait for its thread. Stop is cooperative
@@ -145,6 +158,24 @@ impl Child {
         }
     }
 }
+
+/// [`Supervisor::start`] failed: a child's factory panicked on its first
+/// start. Every child already started was stopped again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartError {
+    /// The child whose factory panicked.
+    pub child: String,
+    /// The panic message (truncated like [`ExitReason::Crashed`]).
+    pub reason: String,
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "child {:?} failed to start: {}", self.child, self.reason)
+    }
+}
+
+impl std::error::Error for StartError {}
 
 /// Lifecycle state of a [`Supervisor`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,7 +230,8 @@ enum SupMsg {
 ///
 /// let sup = Supervisor::new("pipeline")
 ///     .child(ChildSpec::new("worker-1", || Worker))
-///     .start();
+///     .start()
+///     .expect("every child started");
 /// assert_eq!(sup.status().state, SupervisorState::Running);
 /// assert_eq!(sup.status().children.len(), 1);
 /// sup.stop();
@@ -255,7 +287,13 @@ impl Supervisor {
     }
 
     /// Spawn the supervisor thread and start every child in order.
-    pub fn start(self) -> SupervisorHandle {
+    ///
+    /// # Errors
+    ///
+    /// [`StartError`] when a child's factory panics on its first start (the
+    /// OTP `init` failure): the children started before it are stopped and
+    /// the supervisor does not run.
+    pub fn start(self) -> Result<SupervisorHandle, StartError> {
         // One queue for child exits and shutdown commands alike: the exit
         // sink clones this sender, so no select/forwarder is needed.
         let (tx, rx) = mpsc::channel::<SupMsg>();
@@ -284,19 +322,36 @@ impl Supervisor {
             })
         };
         let thread_shared = Arc::clone(&shared);
-        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let name = self.name.clone();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), StartError>>();
         let join = std::thread::spawn(move || {
-            run_supervisor(self, rx, exit_sink, thread_shared, ready_tx)
+            let state = Arc::clone(&thread_shared);
+            let run = catch_unwind(AssertUnwindSafe(|| {
+                run_supervisor(self, rx, exit_sink, thread_shared, ready_tx)
+            }));
+            // A supervisor bug must not leave the status claiming Running.
+            if run.is_err() {
+                state.state.store(SUP_FAILED, Ordering::Relaxed);
+            }
         });
         // Don't hand back the handle until every child's first generation is
         // started, so `child_ref` works immediately after `start()`.
-        let _ = ready_rx.recv();
-        SupervisorHandle {
+        let ready = ready_rx.recv().unwrap_or_else(|_| {
+            Err(StartError {
+                child: name,
+                reason: "supervisor thread panicked".to_string(),
+            })
+        });
+        if let Err(err) = ready {
+            let _ = join.join();
+            return Err(err);
+        }
+        Ok(SupervisorHandle {
             cmd: tx,
             shared,
             registry,
             join: Mutex::new(Some(join)),
-        }
+        })
     }
 }
 
@@ -343,12 +398,7 @@ impl SupervisorHandle {
         let children = self.shared.children.lock().unwrap();
         let entry = children.iter().find(|e| e.shared.name() == name)?;
         let tx = entry.tx.lock().unwrap();
-        let erased = tx.as_ref()?;
-        let sender = erased.downcast_ref::<SyncSender<Envelope<M>>>()?;
-        Some(ActorRef {
-            tx: sender.clone(),
-            shared: Arc::clone(&entry.shared),
-        })
+        tx.as_ref()?.downcast_ref::<ActorRef<M>>().cloned()
     }
 
     /// The child registry (same one [`Supervisor::registry`] returned).
@@ -382,7 +432,7 @@ fn run_supervisor(
     rx: mpsc::Receiver<SupMsg>,
     exit_sink: ExitSink,
     shared: Arc<SupShared>,
-    ready: Sender<()>,
+    ready: Sender<Result<(), StartError>>,
 ) {
     let entries = shared.children.lock().unwrap().clone();
     // Register every child up front; registry entries survive restarts.
@@ -402,10 +452,19 @@ fn run_supervisor(
             generation: 0,
         })
         .collect();
-    for child in &mut children {
-        child.start(&exit_sink);
+    for i in 0..children.len() {
+        if let Err(reason) = children[i].start(&exit_sink) {
+            stop_all(&mut children[..i]);
+            shared.state.store(SUP_FAILED, Ordering::Relaxed);
+            let _ = ready.send(Err(StartError {
+                child: children[i].spec.name.clone(),
+                reason,
+            }));
+            return;
+        }
     }
-    let _ = ready.send(());
+    // The caller is blocked in `start` on this; it cannot have gone away.
+    let _ = ready.send(Ok(()));
 
     let mut restarts: VecDeque<Instant> = VecDeque::new();
     while let Ok(msg) = rx.recv() {
@@ -460,8 +519,18 @@ fn run_supervisor(
                         child.stop_and_join();
                     }
                 }
+                // A factory that panics on restart reports as that child's
+                // crash, so it counts toward intensity like any other; the
+                // rest of the set waits for that exit's restart.
                 for child in &mut children[range] {
-                    child.start(&exit_sink);
+                    if let Err(reason) = child.start(&exit_sink) {
+                        exit_sink(Exit {
+                            id: child.entry.shared.id(),
+                            generation: child.generation,
+                            reason: ExitReason::Crashed(reason),
+                        });
+                        break;
+                    }
                 }
             }
         }
@@ -538,7 +607,8 @@ mod tests {
                     bombs: Arc::clone(&b2),
                 }
             }))
-            .start();
+            .start()
+            .unwrap();
 
         let flaky: ActorRef<FlakyMsg> = sup.child_ref("flaky").unwrap();
         flaky.tell(FlakyMsg::Boom).unwrap();
@@ -575,7 +645,8 @@ mod tests {
                 })
                 .restart(Restart::Transient),
             )
-            .start();
+            .start()
+            .unwrap();
         wait_for(|| starts.load(Ordering::SeqCst) == 1);
 
         let steady: ActorRef<()> = sup.child_ref("steady").unwrap();
@@ -612,7 +683,8 @@ mod tests {
                 b2.fetch_add(1, Ordering::SeqCst);
                 Quiet
             }))
-            .start();
+            .start()
+            .unwrap();
         wait_for(|| starts_a.load(Ordering::SeqCst) == 1 && starts_b.load(Ordering::SeqCst) == 1);
 
         let a: ActorRef<FlakyMsg> = sup.child_ref("a").unwrap();
@@ -646,7 +718,8 @@ mod tests {
                     bombs: Arc::clone(&b2),
                 }
             }))
-            .start();
+            .start()
+            .unwrap();
         wait_for(|| starts.load(Ordering::SeqCst) == 1);
         let child: ActorRef<()> = sup.child_ref("accented").unwrap();
         child.tell(()).unwrap();
@@ -687,7 +760,8 @@ mod tests {
             .child(ChildSpec::new("b", move || Counted {
                 started: Arc::clone(&b2),
             }))
-            .start();
+            .start()
+            .unwrap();
         wait_for(|| starts_a.load(Ordering::SeqCst) == 1 && started_b.load(Ordering::SeqCst) == 1);
 
         let a: ActorRef<FlakyMsg> = sup.child_ref("a").unwrap();
@@ -719,13 +793,65 @@ mod tests {
         let sup = Supervisor::new("doomed")
             .intensity(2, Duration::from_secs(60))
             .child(ChildSpec::new("bomber", || AlwaysBombs))
-            .start();
+            .start()
+            .unwrap();
         wait_for(|| sup.status().state == SupervisorState::Failed);
         assert!(
             sup.status()
                 .children
                 .iter()
                 .all(|c| c.state != ActorState::Running)
+        );
+    }
+
+    struct Quiet;
+    impl Actor for Quiet {
+        type Msg = ();
+        fn handle(&mut self, _msg: ()) {}
+    }
+
+    #[test]
+    fn panicking_factory_on_first_start_fails_start() {
+        let sup = Supervisor::new("broken")
+            .child(ChildSpec::new("ok", || Quiet))
+            .child(ChildSpec::new("bad", || -> Quiet { panic!("no config") }));
+        let registry = sup.registry();
+        let err = sup.start().err().expect("start fails");
+        assert_eq!(err.child, "bad");
+        assert_eq!(err.reason, "no config");
+        // The sibling that did start was stopped again.
+        let ok = registry.snapshot();
+        assert_eq!(ok[0].state, ActorState::Stopped);
+        assert_eq!(ok[1].state, ActorState::Crashed);
+    }
+
+    #[test]
+    fn panicking_factory_on_restart_counts_toward_intensity() {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let s2 = Arc::clone(&starts);
+        let bombs = Arc::new(AtomicUsize::new(1));
+        let b2 = Arc::clone(&bombs);
+        let sup = Supervisor::new("refactory")
+            .intensity(2, Duration::from_secs(60))
+            .child(ChildSpec::new("flaky", move || {
+                if s2.fetch_add(1, Ordering::SeqCst) > 0 {
+                    panic!("factory gave up");
+                }
+                Flaky {
+                    bombs: Arc::clone(&b2),
+                }
+            }))
+            .start()
+            .unwrap();
+        let flaky: ActorRef<FlakyMsg> = sup.child_ref("flaky").unwrap();
+        flaky.tell(FlakyMsg::Boom).unwrap();
+        wait_for(|| sup.status().state == SupervisorState::Failed);
+        assert_eq!(starts.load(Ordering::SeqCst), 3);
+        let status = sup.status();
+        assert_eq!(status.children[0].state, ActorState::Crashed);
+        assert_eq!(
+            status.children[0].last_error.as_deref(),
+            Some("factory gave up")
         );
     }
 
@@ -744,7 +870,8 @@ mod tests {
                 })
                 .backoff(Duration::from_millis(300)),
             )
-            .start();
+            .start()
+            .unwrap();
         wait_for(|| starts.load(Ordering::SeqCst) == 1);
         let flaky: ActorRef<FlakyMsg> = sup.child_ref("flaky").unwrap();
         flaky.tell(FlakyMsg::Boom).unwrap();

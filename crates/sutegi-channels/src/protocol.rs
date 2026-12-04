@@ -39,6 +39,15 @@ pub const EV_ERROR: &str = "stg:error";
 pub const EV_CLOSE: &str = "stg:close";
 pub const EV_HEARTBEAT: &str = "heartbeat";
 
+/// Longest accepted `topic`, in bytes. A topic is stored per membership,
+/// keyed in the topic and broker maps, and echoed in every reply.
+pub const MAX_TOPIC_LEN: usize = 256;
+/// Longest accepted `event` name, in bytes.
+pub const MAX_EVENT_LEN: usize = 128;
+/// Longest accepted `ref` / `join_ref`, in bytes (echoed in replies; a
+/// `join_ref` is stored per membership).
+pub const MAX_REF_LEN: usize = 128;
+
 /// One parsed inbound frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Envelope {
@@ -53,27 +62,40 @@ pub struct Envelope {
 
 /// Parse one text frame. The bytes are client-controlled: every failure is
 /// an `Err` with a reason (echoed back in an `stg:error`), never a panic.
+/// Reasons name the offending field but never quote its value, and `topic`,
+/// `event`, `ref` and `join_ref` are length-capped ([`MAX_TOPIC_LEN`],
+/// [`MAX_EVENT_LEN`], [`MAX_REF_LEN`]) before anything stores or echoes them.
 pub fn parse(text: &str) -> Result<Envelope, String> {
-    let json = Json::parse(text).map_err(|e| format!("not JSON: {e}"))?;
+    // The JSON error can quote input (an over-long number literal): clip it.
+    let json = Json::parse(text).map_err(|e| format!("not JSON: {}", clip(&e, 96)))?;
     let obj = json.as_object().ok_or("envelope must be a JSON object")?;
-    let field = |k: &str| -> Result<String, String> {
-        obj.get(k)
+    let bounded = |k: &str, v: &str, max: usize| -> Result<String, String> {
+        if v.len() > max {
+            return Err(format!("envelope field {k:?} is longer than {max} bytes"));
+        }
+        Ok(v.to_string())
+    };
+    let field = |k: &str, max: usize| -> Result<String, String> {
+        let v = obj
+            .get(k)
             .and_then(Json::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| format!("envelope is missing string field {k:?}"))
+            .ok_or_else(|| format!("envelope is missing string field {k:?}"))?;
+        bounded(k, v, max)
     };
     let opt_field = |k: &str| -> Result<Option<String>, String> {
         match obj.get(k) {
             None => Ok(None),
             Some(v) if v.is_null() => Ok(None),
-            Some(v) => v
-                .as_str()
-                .map(|s| Some(s.to_string()))
-                .ok_or_else(|| format!("envelope field {k:?} must be a string")),
+            Some(v) => {
+                let v = v
+                    .as_str()
+                    .ok_or_else(|| format!("envelope field {k:?} must be a string"))?;
+                bounded(k, v, MAX_REF_LEN).map(Some)
+            }
         }
     };
-    let topic = field("topic")?;
-    let event = field("event")?;
+    let topic = field("topic", MAX_TOPIC_LEN)?;
+    let event = field("event", MAX_EVENT_LEN)?;
     if topic.is_empty() || event.is_empty() {
         return Err("topic and event must be non-empty".into());
     }
@@ -84,6 +106,15 @@ pub fn parse(text: &str) -> Result<Envelope, String> {
         join_ref: opt_field("join_ref")?,
         payload: obj.get("payload").cloned().unwrap_or(Json::Null),
     })
+}
+
+/// `s` cut to at most `max` bytes on a char boundary.
+fn clip(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Serialize a server→client frame. `reference`/`join_ref` are omitted when
@@ -172,6 +203,27 @@ mod tests {
             let err = parse(frame).unwrap_err();
             assert!(err.contains(needle), "frame {frame:?} gave {err:?}");
         }
+    }
+
+    #[test]
+    fn oversized_fields_are_refused_without_echoing_them() {
+        let huge = "y".repeat(MAX_TOPIC_LEN + 1);
+        for frame in [
+            format!(r#"{{"topic":"{huge}","event":"e"}}"#),
+            format!(r#"{{"topic":"t","event":"{huge}"}}"#),
+            format!(r#"{{"topic":"t","event":"e","ref":"{huge}"}}"#),
+            format!(r#"{{"topic":"t","event":"e","join_ref":"{huge}"}}"#),
+            format!(
+                r#"{{"topic":"t","event":"e","payload":{}}}"#,
+                "9".repeat(4096)
+            ),
+        ] {
+            let err = parse(&frame).unwrap_err();
+            assert!(!err.contains("yyyy"), "reason echoes input: {err}");
+            assert!(err.len() < 128, "reason is bounded: {err}");
+        }
+        let at_cap = "z".repeat(MAX_TOPIC_LEN);
+        assert!(parse(&format!(r#"{{"topic":"{at_cap}","event":"e"}}"#)).is_ok());
     }
 
     #[test]
