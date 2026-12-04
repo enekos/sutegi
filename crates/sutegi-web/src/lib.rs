@@ -25,6 +25,8 @@ mod files;
 mod otel;
 pub use access::{AccessLog, REQUEST_ID_HEADER};
 pub use download::download;
+mod rate_limit;
+pub use rate_limit::{RateLimit, rate_limit};
 mod respond;
 pub use respond::{Error, IntoResponse};
 
@@ -416,6 +418,9 @@ pub struct App {
     /// Explicit opt-in to serving the ops surface with no guard. Off by
     /// default: no guard and no opt-in means the surface is closed (403).
     ops_public: bool,
+    /// Extra `Host` names an [`ops_public`](App::ops_public) surface answers
+    /// to, beyond loopback.
+    ops_hosts: Vec<String>,
     models: Vec<Json>,
     capabilities: Option<Json>,
     search: Vec<Json>,
@@ -495,6 +500,7 @@ impl App {
             middleware: Vec::new(),
             ops_guard: None,
             ops_public: false,
+            ops_hosts: Vec::new(),
             models: Vec::new(),
             capabilities: None,
             search: Vec::new(),
@@ -904,8 +910,24 @@ impl App {
     /// local development or a listener that is unreachable from outside; a
     /// set [`ops_guard`](Self::ops_guard) still takes precedence. [`App::serve`]
     /// prints a warning when this is on.
+    ///
+    /// The unguarded surface only answers requests whose `Host` is a loopback
+    /// name (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`) or one listed
+    /// with [`ops_hosts`](Self::ops_hosts); anything else gets `403`. That
+    /// closes DNS rebinding: a page on `evil.example` re-pointed at
+    /// `127.0.0.1` still sends `Host: evil.example`.
     pub fn ops_public(mut self) -> App {
         self.ops_public = true;
+        self
+    }
+
+    /// Additional `Host` names (port ignored, case-insensitive) an
+    /// [`ops_public`](Self::ops_public) surface answers to, e.g. a dev
+    /// container's `app` or `app.internal`. Has no effect under an
+    /// [`ops_guard`](Self::ops_guard).
+    pub fn ops_hosts<S: Into<String>>(mut self, hosts: impl IntoIterator<Item = S>) -> App {
+        self.ops_hosts
+            .extend(hosts.into_iter().map(|h| h.into().to_ascii_lowercase()));
         self
     }
 
@@ -1039,7 +1061,13 @@ impl App {
         let access_log = Arc::new(self.access_log);
         let logs_exposed = self.ops_guard.is_some();
         let ops_public = self.ops_public;
+        let ops_hosts = std::mem::take(&mut self.ops_hosts);
         let ops_guard = Arc::new(self.ops_guard);
+        let ops_failures = rate_limit::Buckets::new(
+            OPS_GUARD_FAILURES,
+            OPS_GUARD_FAILURE_WINDOW,
+            OPS_GUARD_MAX_CLIENTS,
+        );
         let readiness = Arc::new(self.readiness);
         let lifecycle = self.lifecycle.clone();
         let state = Arc::new(self.state);
@@ -1096,11 +1124,32 @@ impl App {
                 if ops_surface {
                     match &*ops_guard {
                         Some(guard) => {
+                            // The guard runs before the middleware chain, so
+                            // an app-wide rate limit never sees these: throttle
+                            // failed credentials here, per client, or the
+                            // token is open to online brute force.
+                            let client = rate_limit::peer_addr(&req).map(rate_limit::client_key);
+                            let client = client
+                                .unwrap_or(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED));
+                            if !ops_failures.has_token(client) {
+                                return text(429, "429 Too Many Requests")
+                                    .with_header("retry-after", OPS_GUARD_RETRY_AFTER);
+                            }
                             if let Some(resp) = guard(&req) {
+                                if matches!(resp.status, 401 | 403) {
+                                    ops_failures.take(client);
+                                }
                                 return resp;
                             }
                         }
-                        None if ops_public => {}
+                        None if ops_public => {
+                            if !ops_host_allowed(&req, &ops_hosts) {
+                                return Error::forbidden(
+                                    "ops surface: Host is not loopback or an App::ops_hosts entry",
+                                )
+                                .into_response();
+                            }
+                        }
                         None => {
                             return Error::forbidden(
                                 "ops surface is closed: configure App::ops_guard \
@@ -1165,9 +1214,10 @@ impl App {
                     return (route.handler)(&ctx);
                 }
 
-                // Distinguish "no such path" from "wrong method".
-                if routes.iter().any(|r| match_segs(&r.segs, &segs).is_some()) {
-                    return text(405, "405 Method Not Allowed");
+                // Distinguish "no such path" from "wrong method"; a 405 must
+                // say what is allowed (RFC 9110 §15.5.6).
+                if let Some(allow) = allowed_methods(&routes, &segs) {
+                    return text(405, "405 Method Not Allowed").with_header("allow", &allow);
                 }
                 not_found()
             })();
@@ -1414,9 +1464,56 @@ fn validate_tool_args(schema: &Json, args: &Json) -> Result<(), Error> {
     Ok(())
 }
 
+/// A tool call's argument object. The JSON content type is mandatory even
+/// for an empty body: without it a web page could fire a `no-cors` POST at
+/// `/__tools/x` (see [`declares_json`]) — on an unguarded local surface
+/// that is any site the developer visits invoking app code.
+fn tool_args(c: &Ctx) -> Result<Json, Error> {
+    if !declares_json(c.req) {
+        return Err(Error::new(415, UNSUPPORTED_JSON_TYPE));
+    }
+    parse_json(c.req).map_err(Error::bad_request)
+}
+
+/// Failed ops-guard credentials allowed per client before `429`…
+const OPS_GUARD_FAILURES: u32 = 10;
+/// …refilled over this window.
+const OPS_GUARD_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+/// `retry-after` seconds on a throttled ops request (one refill step).
+const OPS_GUARD_RETRY_AFTER: &str = "6";
+/// Clients the ops failure throttle tracks at once.
+const OPS_GUARD_MAX_CLIENTS: usize = 4096;
+
+/// May an unguarded ([`App::ops_public`]) ops surface answer this request?
+/// Yes for a loopback `Host` or one listed in `extra`. A request with no
+/// `Host` at all is not from a browser (HTTP/1.1 requires it on the wire,
+/// enforced by the parser), so in-process callers pass.
+fn ops_host_allowed(req: &Request, extra: &[String]) -> bool {
+    let Some(host) = req.header("host") else {
+        return true;
+    };
+    let host = host.trim().to_ascii_lowercase();
+    // Strip the port: `[v6]:port`, `name:port`, or a bare name / `[v6]`.
+    let name = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((v6, _)) => v6,
+            None => return false,
+        },
+        None => host.split_once(':').map_or(host.as_str(), |(n, _)| n),
+    };
+    let name = name.trim_end_matches('.');
+    if name == "localhost" || name.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = name.parse::<std::net::IpAddr>() {
+        return ip.is_loopback() || extra.iter().any(|h| h == name);
+    }
+    extra.iter().any(|h| h.trim_end_matches('.') == name)
+}
+
 fn tool_invoke(defs: &[ToolDef], c: &Ctx) -> Response {
     let name = c.param("name").unwrap_or("").to_string();
-    let args = match c.json() {
+    let args = match tool_args(c) {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
@@ -1445,7 +1542,7 @@ fn tool_invoke(defs: &[ToolDef], c: &Ctx) -> Response {
 
 fn tool_stream(defs: &Arc<Vec<ToolDef>>, c: &Ctx) -> Response {
     let name = c.param("name").unwrap_or("").to_string();
-    let args = match c.json() {
+    let args = match tool_args(c) {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
@@ -1584,7 +1681,48 @@ fn split_segments(path: &str) -> Vec<&str> {
     path.trim_matches('/').split('/').collect()
 }
 
+/// The route for `method` on `segs`. `HEAD` falls back to the `GET` route
+/// (RFC 9110 §9.3.2): the server writes the same head and drops the body.
 fn match_route<'a>(
+    routes: &'a [Route],
+    method: Method,
+    segs: &[&str],
+) -> Option<(&'a Route, Params)> {
+    match_method(routes, method, segs).or_else(|| {
+        (method == Method::Head)
+            .then(|| match_method(routes, Method::Get, segs))
+            .flatten()
+    })
+}
+
+/// The `Allow` value for a path some route matches, or `None` if none does.
+fn allowed_methods(routes: &[Route], segs: &[&str]) -> Option<String> {
+    let routed: Vec<Method> = routes
+        .iter()
+        .filter(|r| match_segs(&r.segs, segs).is_some())
+        .map(|r| r.method)
+        .collect();
+    if routed.is_empty() {
+        return None;
+    }
+    let order = [
+        Method::Get,
+        Method::Head,
+        Method::Post,
+        Method::Put,
+        Method::Patch,
+        Method::Delete,
+        Method::Options,
+    ];
+    let allow: Vec<&str> = order
+        .iter()
+        .filter(|m| routed.contains(m) || (**m == Method::Head && routed.contains(&Method::Get)))
+        .map(Method::as_str)
+        .collect();
+    Some(allow.join(", "))
+}
+
+fn match_method<'a>(
     routes: &'a [Route],
     method: Method,
     segs: &[&str],
@@ -1838,38 +1976,6 @@ pub fn secure_headers() -> impl Fn(&Request, Response) -> Response + Send + Sync
     }
 }
 
-/// A per-client-IP token-bucket rate limiter (pre-middleware). Allows bursts up
-/// to `max_requests`, refilling over `per`; returns `429` when exhausted.
-pub fn rate_limit(
-    max_requests: u32,
-    per: Duration,
-) -> impl Fn(&Request) -> Option<Response> + Send + Sync + 'static {
-    let buckets: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<String, (f64, std::time::Instant)>>,
-    > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-    let capacity = max_requests as f64;
-    let refill_per_sec = if per.as_secs_f64() > 0.0 {
-        capacity / per.as_secs_f64()
-    } else {
-        capacity
-    };
-    move |req: &Request| {
-        let key = req.peer_ip().unwrap_or_else(|| "unknown".to_string());
-        let now = std::time::Instant::now();
-        let mut map = buckets.lock().unwrap();
-        let entry = map.entry(key).or_insert((capacity, now));
-        let elapsed = now.duration_since(entry.1).as_secs_f64();
-        entry.0 = (entry.0 + elapsed * refill_per_sec).min(capacity);
-        entry.1 = now;
-        if entry.0 >= 1.0 {
-            entry.0 -= 1.0;
-            None
-        } else {
-            Some(text(429, "429 Too Many Requests").with_header("retry-after", "1"))
-        }
-    }
-}
-
 /// A streaming response: `producer` writes (and flushes) bytes over time via a
 /// [`StreamSink`]. Sets the given `content_type`; no `Content-Length`.
 pub fn stream(
@@ -1911,8 +2017,20 @@ const UNSUPPORTED_JSON_TYPE: &str = "expected content-type: application/json";
 /// without a CORS preflight — does not, which is what makes JSON endpoints
 /// (and `/__tools`) immune to form-based CSRF.
 fn is_json_request(req: &Request) -> bool {
+    match req.header("content-type") {
+        Some(_) => declares_json(req),
+        None => req.body.is_empty(),
+    }
+}
+
+/// Does the request carry a JSON `Content-Type`? Unlike [`is_json_request`],
+/// a missing header fails even with an empty body: a JSON content type is not
+/// CORS-safelisted, so demanding it forces any cross-site `fetch` through a
+/// preflight the server never approves — a `no-cors` POST from a web page
+/// cannot reach the endpoint at all.
+fn declares_json(req: &Request) -> bool {
     let Some(ct) = req.header("content-type") else {
-        return req.body.is_empty();
+        return false;
     };
     let essence = ct
         .split(';')
@@ -2242,6 +2360,86 @@ mod tests {
     }
 
     #[test]
+    fn ops_guard_failures_are_throttled_per_client() {
+        let svc = App::new("t").ops_guard(bearer("s3cr3t")).service();
+        let intro = |peer: &str, token: &str| {
+            svc(Request {
+                path: "/__introspect".into(),
+                headers: vec![("authorization".into(), format!("Bearer {token}"))],
+                peer: Some(peer.into()),
+                ..req(Method::Get, b"")
+            })
+            .status
+        };
+        for _ in 0..OPS_GUARD_FAILURES {
+            assert_eq!(intro("6.6.6.6:1", "guess"), 401);
+        }
+        assert_eq!(intro("6.6.6.6:1", "guess"), 429);
+        // Another client is unaffected.
+        assert_eq!(intro("7.7.7.7:1", "s3cr3t"), 200);
+        assert_eq!(intro("7.7.7.7:1", "guess"), 401);
+    }
+
+    #[test]
+    fn ops_public_answers_only_loopback_or_listed_hosts() {
+        let svc = App::new("t")
+            .ops_public()
+            .ops_hosts(["App.Internal"])
+            .service();
+        let intro = |host: Option<&str>| {
+            svc(Request {
+                path: "/__introspect".into(),
+                headers: host
+                    .map(|h| vec![("host".to_string(), h.to_string())])
+                    .unwrap_or_default(),
+                ..req(Method::Get, b"")
+            })
+            .status
+        };
+        // DNS rebinding: the browser still sends the attacker's name.
+        assert_eq!(intro(Some("evil.example")), 403);
+        assert_eq!(intro(Some("evil.example:8080")), 403);
+        assert_eq!(intro(Some("localhost.evil.example")), 403);
+        assert_eq!(intro(Some("10.0.0.1:8080")), 403);
+        for ok in [
+            "localhost:3000",
+            "LOCALHOST",
+            "app.localhost",
+            "127.0.0.1:8080",
+            "127.1.2.3",
+            "[::1]:80",
+            "app.internal:8080",
+        ] {
+            assert_eq!(intro(Some(ok)), 200, "{ok}");
+        }
+        // In-process callers send no Host.
+        assert_eq!(intro(None), 200);
+    }
+
+    #[test]
+    fn head_uses_the_get_route_and_405_lists_allow() {
+        let svc = App::new("t")
+            .get("/x", "x", |_c| text(200, "body"))
+            .post("/x", "x", |_c| text(201, "made"))
+            .service();
+        let call = |method| {
+            svc(Request {
+                path: "/x".into(),
+                ..req(method, b"")
+            })
+        };
+        assert_eq!(call(Method::Head).status, 200);
+        let denied = call(Method::Delete);
+        assert_eq!(denied.status, 405);
+        let allow = denied
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("allow"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(allow, Some("GET, HEAD, POST"));
+    }
+
+    #[test]
     fn json_requires_a_json_content_type() {
         let svc = App::new("t")
             .ops_public()
@@ -2285,8 +2483,12 @@ mod tests {
             200
         );
         assert_eq!(call("/__tools/t", Some("application/json"), body), 200);
-        // An argument-less call (no body, no type) still works.
-        assert_eq!(call("/__tools/t", None, b""), 200);
+        // An argument-less call to a plain JSON route needs no type...
+        assert_eq!(call("/echo", None, b""), 200);
+        // ...but a tool call must declare JSON even when empty: a `no-cors`
+        // cross-site POST (no type, no body) must not reach the tool.
+        assert_eq!(call("/__tools/t", None, b""), 415);
+        assert_eq!(call("/__tools/t", Some("application/json"), b""), 200);
         assert_eq!(call("/echo", Some("text/plain"), b""), 415);
     }
 

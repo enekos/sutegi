@@ -349,7 +349,7 @@ fn manifest_is_served_at_dunder_channels() {
     boot("127.0.0.1:18485", chat_app);
     let mut stream = TcpStream::connect("127.0.0.1:18485").unwrap();
     stream
-        .write_all(b"GET /__channels HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .write_all(b"GET /__channels HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .unwrap();
     let mut body = Vec::new();
     stream.read_to_end(&mut body).unwrap();
