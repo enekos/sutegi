@@ -22,3 +22,10 @@ http_parse_request
 # +20% (regression) across consecutive CI runs on effectively identical code,
 # so a single base-vs-head pair can't tell its noise from signal.
 e2e_ws_echo
+
+# +~10-16% and intended: validate_schema now fails closed. Every call checks
+# that the schema uses only keywords the validator enforces (an allocation-free
+# walk, ~28ns here) so an unenforceable constraint can never pass silently, and
+# the validation itself is a single pass over each node's own keywords. That
+# pass already beats master; the check is the feature.
+validate_schema

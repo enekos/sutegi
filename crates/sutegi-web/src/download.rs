@@ -1,14 +1,95 @@
-//! Seekable response bodies for recordings and other large objects.
+//! Seekable response bodies for recordings, uploads and other large objects.
+//!
+//! [`download`] serves bytes someone else chose — an uploader, a recording
+//! client — so it never trusts the stored content type to be harmless:
+//! every response carries `x-content-type-options: nosniff` and
+//! `content-security-policy: sandbox` (bar inline PDFs, which the viewer
+//! isolates), and anything outside a small allowlist
+//! of passive media is `content-disposition: attachment`. A stored
+//! `text/html` or `image/svg+xml` upload is therefore a file the browser
+//! saves, not a page that runs script on the app's origin.
 use std::io::{Read, Seek, SeekFrom};
 use sutegi_http::{Method, Request, Response};
 
-/// Serve one already-authorized open object with bounded memory. Supports
-/// GET and HEAD, one byte range (closed, open-ended, or suffix), and 416 for
-/// unsatisfiable ranges. Invalid/multiple ranges are ignored with a full 200.
-/// Range is ignored on HEAD; If-Range falls back to 200 because this helper
-/// does not own an ETag/Last-Modified validator. Authenticate before opening.
-/// Use immutable keys when recording content types must match their bytes.
+/// How the browser should present a [`download_with`] response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    /// `inline` for passive media (non-SVG images, audio, video, PDF, plain
+    /// text); `attachment` for everything else. What [`download`] uses.
+    Auto,
+    /// Always `inline` — the caller vouches for the bytes (e.g. it generated
+    /// them). The CSP sandbox still applies.
+    Inline,
+    /// Always `attachment`.
+    Attachment,
+}
+
+fn essence(content_type: &str) -> String {
+    content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Types a browser renders without running script, so safe to show inline.
+fn inline_safe(content_type: &str) -> bool {
+    let essence = essence(content_type);
+    match essence.split_once('/') {
+        Some(("image", sub)) => !sub.contains("svg"),
+        Some(("audio" | "video", sub)) => !sub.is_empty(),
+        _ => matches!(essence.as_str(), "application/pdf" | "text/plain"),
+    }
+}
+
+/// Serve one already-authorized open object with bounded memory and safe
+/// presentation defaults ([`Disposition::Auto`]); see [`download_with`].
 pub fn download(
+    request: &Request,
+    reader: impl Read + Seek + Send + 'static,
+    content_type: &str,
+) -> Response {
+    download_with(request, reader, content_type, Disposition::Auto)
+}
+
+/// [`download`] with an explicit [`Disposition`]. Supports GET and HEAD, one
+/// byte range (closed, open-ended, or suffix), and 416 for unsatisfiable
+/// ranges. Invalid/multiple ranges are ignored with a full 200. Range is
+/// ignored on HEAD; If-Range falls back to 200 because this helper does not
+/// own an ETag/Last-Modified validator. Authenticate before opening.
+pub fn download_with(
+    request: &Request,
+    reader: impl Read + Seek + Send + 'static,
+    content_type: &str,
+    disposition: Disposition,
+) -> Response {
+    let inline = match disposition {
+        Disposition::Auto => inline_safe(content_type),
+        Disposition::Inline => true,
+        Disposition::Attachment => false,
+    };
+    let content_type = if content_type.trim().is_empty() {
+        "application/octet-stream"
+    } else {
+        content_type
+    };
+    let response = serve_reader(request, reader, content_type).with_header(
+        "content-disposition",
+        if inline { "inline" } else { "attachment" },
+    );
+    // Chromium's PDF viewer refuses to render under a CSP sandbox, and a PDF's
+    // own scripts run in the viewer, never on the app's origin.
+    if inline && essence(content_type) == "application/pdf" {
+        response
+    } else {
+        response.with_header("content-security-policy", "sandbox")
+    }
+}
+
+/// The range/HEAD machinery shared by [`download`] and static files: no
+/// presentation policy beyond `nosniff`, which is always right.
+pub(crate) fn serve_reader(
     request: &Request,
     mut reader: impl Read + Seek + Send + 'static,
     content_type: &str,
@@ -30,6 +111,7 @@ pub fn download(
         Some(Range::Unsatisfiable) => {
             return Response::new(416)
                 .with_header("accept-ranges", "bytes")
+                .with_header("x-content-type-options", "nosniff")
                 .with_header("content-range", &format!("bytes */{length}"));
         }
         _ => (200, 0, length),
@@ -39,6 +121,7 @@ pub fn download(
     }
     let mut response = Response::new(status)
         .with_header("content-type", content_type)
+        .with_header("x-content-type-options", "nosniff")
         .with_header("accept-ranges", "bytes");
     if status == 206 {
         response = response.with_header(
@@ -137,5 +220,94 @@ mod tests {
             assert!(wire.contains(&format!("content-length: {}\r\n", body.len())));
             assert_eq!(wire.split_once("\r\n\r\n").unwrap().1, body);
         }
+    }
+    fn header<'a>(r: &'a Response, name: &str) -> Option<&'a str> {
+        r.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn get() -> Request {
+        Request {
+            method: Method::Get,
+            path: "/file".into(),
+            query: String::new(),
+            version: "HTTP/1.1".into(),
+            headers: vec![],
+            body: vec![],
+            peer: None,
+        }
+    }
+
+    #[test]
+    fn uploader_chosen_active_types_are_attachments_in_a_sandbox() {
+        for content_type in [
+            "text/html",
+            "TEXT/HTML; charset=utf-8",
+            "image/svg+xml",
+            "application/xhtml+xml",
+            "application/javascript",
+            "text/xml",
+            "",
+        ] {
+            let r = download(&get(), Cursor::new(b"<script>".to_vec()), content_type);
+            assert_eq!(r.status, 200);
+            assert_eq!(header(&r, "x-content-type-options"), Some("nosniff"));
+            assert_eq!(header(&r, "content-security-policy"), Some("sandbox"));
+            assert_eq!(
+                header(&r, "content-disposition"),
+                Some("attachment"),
+                "{content_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn passive_media_stays_inline_and_inline_is_an_explicit_opt_in() {
+        for content_type in [
+            "image/png",
+            "text/plain; charset=utf-8",
+            "audio/ogg",
+            "video/webm",
+        ] {
+            let r = download(&get(), Cursor::new(b"x".to_vec()), content_type);
+            assert_eq!(
+                header(&r, "content-disposition"),
+                Some("inline"),
+                "{content_type}"
+            );
+            assert_eq!(header(&r, "x-content-type-options"), Some("nosniff"));
+            assert_eq!(header(&r, "content-security-policy"), Some("sandbox"));
+        }
+        let pdf = download(&get(), Cursor::new(b"%PDF".to_vec()), "application/pdf");
+        assert_eq!(header(&pdf, "content-disposition"), Some("inline"));
+        assert_eq!(header(&pdf, "x-content-type-options"), Some("nosniff"));
+        assert_eq!(header(&pdf, "content-security-policy"), None);
+        let pdf_saved = download_with(
+            &get(),
+            Cursor::new(b"%PDF".to_vec()),
+            "application/pdf",
+            Disposition::Attachment,
+        );
+        assert_eq!(
+            header(&pdf_saved, "content-security-policy"),
+            Some("sandbox")
+        );
+        let forced = download_with(
+            &get(),
+            Cursor::new(b"<p>".to_vec()),
+            "text/html",
+            Disposition::Inline,
+        );
+        assert_eq!(header(&forced, "content-disposition"), Some("inline"));
+        assert_eq!(header(&forced, "content-security-policy"), Some("sandbox"));
+        let saved = download_with(
+            &get(),
+            Cursor::new(b"x".to_vec()),
+            "image/png",
+            Disposition::Attachment,
+        );
+        assert_eq!(header(&saved, "content-disposition"), Some("attachment"));
     }
 }
