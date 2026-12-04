@@ -20,6 +20,15 @@ use sutegi_crypto::{
 /// OWASP-recommended PBKDF2-HMAC-SHA256 work factor.
 pub const DEFAULT_ITERATIONS: u32 = 600_000;
 
+/// Lowest iteration count hashed or accepted. A stored hash below it is
+/// treated as unverifiable — nothing this weak should ever authenticate.
+pub const MIN_ITERATIONS: u32 = 1_000;
+
+/// Highest iteration count hashed or accepted. A stored (or injected) PHC
+/// string is otherwise a CPU-burn knob: `i=4294967295` would pin a core for
+/// hours per login attempt.
+pub const MAX_ITERATIONS: u32 = 10_000_000;
+
 const SALT_LEN: usize = 16;
 
 /// Hash a password with the default work factor. Returns a PHC-style string
@@ -29,9 +38,16 @@ pub fn hash_password(password: &str) -> Result<String, String> {
 }
 
 /// Hash with an explicit iteration count (tuning, or fast test setups).
+///
+/// # Errors
+///
+/// If `iterations` is outside [`MIN_ITERATIONS`]`..=`[`MAX_ITERATIONS`], or
+/// OS randomness is unavailable.
 pub fn hash_password_with(password: &str, iterations: u32) -> Result<String, String> {
-    if iterations == 0 {
-        return Err("iterations must be positive".to_string());
+    if !(MIN_ITERATIONS..=MAX_ITERATIONS).contains(&iterations) {
+        return Err(format!(
+            "iterations must be within {MIN_ITERATIONS}..={MAX_ITERATIONS}"
+        ));
     }
     let salt = random_bytes(SALT_LEN)?;
     let dk = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iterations);
@@ -43,7 +59,8 @@ pub fn hash_password_with(password: &str, iterations: u32) -> Result<String, Str
 }
 
 /// Verify a password against a stored PHC string, in constant time over the
-/// derived keys. Any parse failure is simply `false`.
+/// derived keys. Any parse failure — including an iteration count outside
+/// [`MIN_ITERATIONS`]`..=`[`MAX_ITERATIONS`] — is simply `false`.
 pub fn verify_password(password: &str, stored: &str) -> bool {
     let Some((iterations, salt, expected)) = parse_phc(stored) else {
         return false;
@@ -62,14 +79,6 @@ pub fn needs_rehash(stored: &str, iterations: u32) -> bool {
     }
 }
 
-/// A short fingerprint of a stored hash — what sessions, remember tokens,
-/// and reset links bind to so they die when the password changes. Not
-/// secret-bearing: 16 hex chars of SHA-256 over the PHC string.
-pub(crate) fn fingerprint(stored_hash: &str) -> String {
-    use sutegi_crypto::{hex, sha256};
-    hex(&sha256(stored_hash.as_bytes()))[..16].to_string()
-}
-
 fn parse_phc(stored: &str) -> Option<(u32, Vec<u8>, Vec<u8>)> {
     let mut parts = stored.split('$');
     if !parts.next()?.is_empty() {
@@ -81,7 +90,11 @@ fn parse_phc(stored: &str) -> Option<(u32, Vec<u8>, Vec<u8>)> {
     let iterations: u32 = parts.next()?.strip_prefix("i=")?.parse().ok()?;
     let salt = base64_decode(parts.next()?).ok()?;
     let hash = base64_decode(parts.next()?).ok()?;
-    if parts.next().is_some() || salt.is_empty() || hash.len() != 32 || iterations == 0 {
+    if parts.next().is_some()
+        || salt.is_empty()
+        || hash.len() != 32
+        || !(MIN_ITERATIONS..=MAX_ITERATIONS).contains(&iterations)
+    {
         return None;
     }
     Some((iterations, salt, hash))
@@ -117,6 +130,8 @@ mod tests {
             "",
             "plaintext",
             "$pbkdf2-sha256$i=0$AAAA$AAAA",
+            "$pbkdf2-sha256$i=1$AAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "$pbkdf2-sha256$i=4294967295$AAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
             "$pbkdf2-sha256$i=x$AAAA$AAAA",
             "$argon2id$i=3$AAAA$AAAA",
             "$pbkdf2-sha256$i=1000$notb64!$AAAA",
@@ -124,6 +139,24 @@ mod tests {
         ] {
             assert!(!verify_password("pw", bad), "{bad:?} must not verify");
         }
+    }
+
+    #[test]
+    fn iteration_bounds_are_enforced() {
+        assert!(hash_password_with("pw", MIN_ITERATIONS - 1).is_err());
+        assert!(hash_password_with("pw", MAX_ITERATIONS + 1).is_err());
+        // A well-formed PHC string whose count is out of bounds never
+        // reaches PBKDF2: it would otherwise burn ~u32::MAX rounds here.
+        let ok = hash_password_with("pw", FAST).unwrap();
+        let (salt, dk) = ok.rsplit_once('$').unwrap();
+        let salt = salt.rsplit_once('$').unwrap().1;
+        let start = std::time::Instant::now();
+        for i in [1u32, 999, MAX_ITERATIONS + 1, u32::MAX] {
+            let forged = format!("$pbkdf2-sha256$i={i}${salt}${dk}");
+            assert!(!verify_password("pw", &forged), "i={i} must not verify");
+            assert!(needs_rehash(&forged, FAST));
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]
@@ -138,10 +171,10 @@ mod tests {
     fn known_answer_pbkdf2_shape() {
         // The underlying PBKDF2 is KAT-tested in sutegi-crypto; here we pin
         // the PHC serialization format itself.
-        let phc = hash_password_with("pw", 2).unwrap();
+        let phc = hash_password_with("pw", MIN_ITERATIONS).unwrap();
         let mut parts = phc.split('$').skip(1);
         assert_eq!(parts.next(), Some("pbkdf2-sha256"));
-        assert_eq!(parts.next(), Some("i=2"));
+        assert_eq!(parts.next(), Some("i=1000"));
         assert!(parts.next().is_some()); // salt
         assert_eq!(base64_decode(parts.next().unwrap()).unwrap().len(), 32);
     }

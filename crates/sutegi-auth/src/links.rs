@@ -1,10 +1,25 @@
 //! Expiring, purpose-scoped **signed tokens** for email links (verification,
 //! password reset). Stateless: `purpose | uid | exp | bind` is hex-encoded
 //! and HMAC-SHA256-signed; nothing is stored. The `bind` slot ties a token to
-//! a piece of current state (e.g. a fingerprint of the password hash) so the
-//! token dies when that state changes.
+//! a piece of current state (e.g. a fingerprint of the user's credential
+//! generation and email address) so the token dies when that state changes.
 
 use sutegi_crypto::{constant_time_eq, from_hex, hex, hmac_sha256};
+
+/// A short, unambiguous fingerprint of `parts` — what a link's `bind` slot
+/// carries (e.g. `[epoch, email]`). Length-prefixed so `["a|b", "c"]` and
+/// `["a", "b|c"]` differ. Not secret-bearing: 16 hex chars of SHA-256.
+#[cfg(feature = "mail")]
+pub(crate) fn fingerprint(parts: &[&str]) -> String {
+    let mut buf = Vec::new();
+    for part in parts {
+        buf.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        buf.extend_from_slice(part.as_bytes());
+    }
+    let mut out = hex(&sutegi_crypto::sha256(&buf));
+    out.truncate(16);
+    out
+}
 
 /// A signer/verifier over one secret. Cheap to clone.
 #[derive(Clone)]
@@ -100,5 +115,13 @@ mod tests {
         assert_eq!(links.verify("reset", &tampered, 0), None);
         assert_eq!(links.verify("reset", "garbage", 0), None);
         assert_eq!(links.verify("reset", "", 0), None);
+    }
+
+    #[cfg(feature = "mail")]
+    #[test]
+    fn fingerprint_is_unambiguous() {
+        assert_ne!(fingerprint(&["a|b", "c"]), fingerprint(&["a", "b|c"]));
+        assert_eq!(fingerprint(&["1", "x@y.co"]).len(), 16);
+        assert_eq!(fingerprint(&["1", "x@y.co"]), fingerprint(&["1", "x@y.co"]));
     }
 }

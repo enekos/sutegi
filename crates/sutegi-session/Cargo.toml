@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "HMAC-signed cookie sessions and CSRF tokens for Sutegi HTTP applications."
+description = "Encrypted, expiring cookie sessions, signed tokens, and CSRF tokens for Sutegi HTTP applications."
 
 [dependencies]
 sutegi-json = { path = "../sutegi-json", version = "0.16.0" }

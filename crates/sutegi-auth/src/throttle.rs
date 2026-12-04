@@ -25,14 +25,26 @@
 //! ```
 
 use crate::users::{normalize_email, now_secs};
+use std::sync::atomic::{AtomicU64, Ordering};
 use sutegi_json::Json;
 use sutegi_orm::{Backend, ColType, Column, TableSchema, Value};
+
+/// Every this many counted attempts, [`Throttle::attempt`] also prunes stale
+/// windows — amortised housekeeping so a flood of one-off keys (every email
+/// an attacker sprays) cannot grow the table without bound.
+const PRUNE_EVERY: u64 = 64;
+
+/// Rows are pruned only once their window is at least this old (or `per`,
+/// if longer). Throttles with different windows may share the table, so a
+/// row is never pruned while any sane window could still be open on it.
+const PRUNE_MIN_AGE: i64 = 86_400;
 
 /// The throttle store, over any ORM [`Backend`].
 pub struct Throttle<B: Backend> {
     backend: B,
     max: i64,
     per: i64,
+    counted: AtomicU64,
 }
 
 impl<B: Backend> Throttle<B> {
@@ -42,6 +54,7 @@ impl<B: Backend> Throttle<B> {
             backend,
             max: 5,
             per: 60,
+            counted: AtomicU64::new(0),
         }
     }
 
@@ -66,13 +79,29 @@ impl<B: Backend> Throttle<B> {
                 .column(Column::new("attempts", ColType::Integer))
                 .column(Column::new("window_start", ColType::Integer)),
         )?;
+        self.backend.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS auth_throttle_key_unique \
+                 ON auth_throttle (key)",
+            &[],
+        )?;
         self.backend
             .execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS auth_throttle_key_unique \
-                 ON auth_throttle (key)",
+                "CREATE INDEX IF NOT EXISTS auth_throttle_window ON auth_throttle (window_start)",
                 &[],
             )
             .map(|_| ())
+    }
+
+    /// Delete counters whose window closed long ago (at least a day, or
+    /// `per` if longer); returns how many. [`attempt`](Throttle::attempt)
+    /// and [`hit`](Throttle::hit) call this every `PRUNE_EVERY` attempts, so
+    /// you only need it for a scheduled sweep.
+    pub fn prune(&self) -> Result<usize, String> {
+        let horizon = self.per.max(PRUNE_MIN_AGE);
+        self.backend.execute(
+            "DELETE FROM auth_throttle WHERE window_start < ?",
+            &[Value::Int(now_secs().saturating_sub(horizon))],
+        )
     }
 
     /// Count one attempt against `key` and decide, atomically: `Ok(None)`
@@ -129,6 +158,14 @@ impl<B: Backend> Throttle<B> {
     /// and return `(attempts, window_start)` after the increment, in one
     /// statement. `SET` expressions all read the pre-update row.
     fn count(&self, key: &str, now: i64) -> Result<(i64, i64), String> {
+        if self
+            .counted
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(PRUNE_EVERY)
+        {
+            // Housekeeping must never fail the login it piggybacks on.
+            let _ = self.prune();
+        }
         let row = self.backend.query_one(
             "INSERT INTO auth_throttle (key, attempts, window_start) VALUES (?, 1, ?) \
              ON CONFLICT (key) DO UPDATE SET \
@@ -256,6 +293,38 @@ mod tests {
             .execute("UPDATE auth_throttle SET window_start = 1", &[])
             .unwrap();
         assert_eq!(t.attempt("k").unwrap(), None);
+    }
+
+    #[test]
+    fn stale_windows_are_pruned_opportunistically() {
+        let t = store(5, 60);
+        for i in 0..10 {
+            t.hit(&format!("spray-{i}")).unwrap();
+        }
+        // Age them all far past any window.
+        t.backend
+            .execute("UPDATE auth_throttle SET window_start = 1", &[])
+            .unwrap();
+        t.hit("fresh").unwrap();
+        // A recent-but-closed window survives: only day-old rows go.
+        t.backend
+            .execute(
+                "UPDATE auth_throttle SET window_start = ? WHERE key = 'fresh'",
+                &[Value::Int(now_secs() - 3_600)],
+            )
+            .unwrap();
+        for _ in 0..PRUNE_EVERY {
+            t.hit("other").unwrap();
+        }
+        let left: Vec<String> = t
+            .backend
+            .query("SELECT key FROM auth_throttle ORDER BY key", &[])
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.get("key").and_then(Json::as_str).map(String::from))
+            .collect();
+        assert_eq!(left, vec!["fresh".to_string(), "other".to_string()]);
+        assert_eq!(t.prune().unwrap(), 0);
     }
 
     #[test]

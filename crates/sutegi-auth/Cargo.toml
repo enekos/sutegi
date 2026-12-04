@@ -16,6 +16,7 @@ sutegi-crypto = { path = "../sutegi-crypto", version = "0.16.0" }
 sutegi-orm = { path = "../sutegi-orm", version = "0.16.0" }
 sutegi-session = { path = "../sutegi-session", version = "0.16.0" }
 sutegi-web = { path = "../sutegi-web", version = "0.16.0" }
+sutegi-log = { path = "../sutegi-log", version = "0.16.0" }
 sutegi-mail = { path = "../sutegi-mail", version = "0.16.0", optional = true }
 
 [features]
