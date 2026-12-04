@@ -279,7 +279,7 @@ fn kv_store_over_postgres() {
 
     // The same Kv layer that backs single-node SQLite runs unchanged on the
     // multi-pod Postgres backend — useful for small shared state (flags/config).
-    let kv = Kv::with_table(db.clone(), "orm_pg_kv");
+    let kv = Kv::with_table(db.clone(), "orm_pg_kv").unwrap();
     kv.migrate().unwrap();
 
     kv.set("flags", "beta", &Json::Bool(true)).unwrap();
@@ -295,6 +295,22 @@ fn kv_store_over_postgres() {
 
     assert!(kv.delete("flags", "beta").unwrap());
     assert_eq!(kv.count("flags").unwrap(), 1);
+
+    // Prefix scans are literal: LIKE wildcards in the prefix match nothing
+    // but themselves.
+    for k in ["a_b", "axb", "a%c", "A_b"] {
+        kv.set("scan", k, &Json::int(1)).unwrap();
+    }
+    let keys = |p: &str| -> Vec<String> {
+        kv.scan_prefix("scan", p)
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    };
+    assert_eq!(keys("a_"), vec!["a_b"]);
+    assert_eq!(keys("a%"), vec!["a%c"]);
+    assert_eq!(keys("A"), vec!["A_b"]);
 
     db.pool().batch("DROP TABLE orm_pg_kv").unwrap();
 }

@@ -324,15 +324,43 @@ fn valid_ident(s: &str) -> bool {
 /// rebuilds see the correct pre-op state. The shadow starts from the live
 /// database so ops that touch pre-existing tables render correctly.
 fn exec_ops(conn: &dyn Backend, ops: &[SchemaOp]) -> Result<(), String> {
-    let dialect = conn.dialect();
     let mut shadow = conn.introspect()?;
     for op in ops {
-        for sql in render(op, dialect, &shadow)? {
+        for sql in render_live(conn, op, &shadow)? {
             conn.execute(&sql, &[])?;
         }
         apply(&mut shadow, op)?;
     }
     Ok(())
+}
+
+/// [`render`] `op` for `conn`'s dialect, and when that is a SQLite table
+/// rebuild, append the rebuilt table's `CREATE TRIGGER` statements as they
+/// stand in the live database. `DROP TABLE` takes triggers with it and a
+/// schema can't describe them, so without this a rebuild silently loses
+/// full-text sync triggers ([`crate::search::setup`]) and user triggers alike.
+fn render_live(
+    conn: &dyn Backend,
+    op: &SchemaOp,
+    shadow: &[TableSchema],
+) -> Result<Vec<String>, String> {
+    let dialect = conn.dialect();
+    let mut stmts = render(op, dialect, shadow)?;
+    if dialect == Dialect::Sqlite
+        && let Some(table) = crate::schema_diff::sqlite_rebuild_target(op, shadow)
+    {
+        let triggers = conn.query(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' \
+             AND tbl_name = ? COLLATE NOCASE AND sql IS NOT NULL ORDER BY name",
+            &[Value::Text(table.to_string())],
+        )?;
+        stmts.extend(
+            triggers
+                .iter()
+                .filter_map(|row| row.get("sql").and_then(Json::as_str).map(String::from)),
+        );
+    }
+    Ok(stmts)
 }
 
 /// Where a migration stands relative to the history table.
@@ -739,7 +767,6 @@ impl Migrator {
         let done: std::collections::BTreeSet<&str> =
             applied.iter().map(|r| r.version.as_str()).collect();
 
-        let dialect = conn.dialect();
         let mut shadow = conn.introspect()?;
         let mut out = Vec::new();
         for m in self.sorted() {
@@ -750,7 +777,7 @@ impl Migrator {
                 Some(ops) => {
                     let mut stmts = Vec::new();
                     for op in ops {
-                        stmts.extend(render(op, dialect, &shadow)?);
+                        stmts.extend(render_live(conn, op, &shadow)?);
                         apply(&mut shadow, op)?;
                     }
                     Some(stmts)
@@ -1131,7 +1158,7 @@ fn sync_in_tx(conn: &dyn Backend, desired: &[TableSchema]) -> Result<Vec<String>
         if is_drop(op) || op.safety() != crate::schema_diff::Safety::Safe {
             continue;
         }
-        for sql in render(op, dialect, &shadow)? {
+        for sql in render_live(conn, op, &shadow)? {
             conn.execute(&sql, &[])?;
         }
         apply(&mut shadow, op)?;

@@ -183,7 +183,9 @@ fn fts_table(table: &str) -> String {
 /// - **Postgres**: an expression GIN index — invisible to schema
 ///   introspection, nothing added to the user's table.
 /// - **SQLite**: an external-content FTS5 table + insert/update/delete sync
-///   triggers, plus a one-time `rebuild` to index pre-existing rows.
+///   triggers, plus a `rebuild` to index pre-existing rows whenever any of
+///   them had to be (re)created — so re-running `setup` repairs an index
+///   whose triggers were lost.
 pub fn setup<B: Backend>(db: &B, table: &str, pk: &str, cols: &[&str]) -> Result<(), String> {
     check_idents(table, pk, cols)?;
     let fts = fts_table(table);
@@ -199,52 +201,68 @@ pub fn setup<B: Backend>(db: &B, table: &str, pk: &str, cols: &[&str]) -> Result
             )?;
         }
         Dialect::Sqlite => {
-            // Only rebuild when the virtual table is first created.
-            let exists = db
-                .query_one(
-                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-                    &[Value::Text(fts.clone())],
-                )?
-                .is_some();
-            if exists {
-                return Ok(());
-            }
+            // Idempotent per artifact, not per table: a SQLite table rebuild
+            // (ALTER the migrator can't do in place) drops the triggers but
+            // not the FTS table, so each piece is checked on its own and any
+            // repair re-indexes from the content table.
+            let present = |kind: &str, name: &str| -> Result<bool, String> {
+                Ok(db
+                    .query_one(
+                        "SELECT name FROM sqlite_master WHERE type = ? AND name = ?",
+                        &[Value::Text(kind.into()), Value::Text(name.into())],
+                    )?
+                    .is_some())
+            };
             let col_list = cols.join(", ");
-            db.execute(
-                &format!(
-                    "CREATE VIRTUAL TABLE {fts} USING fts5({col_list}, \
-                     content={table}, content_rowid={pk})"
-                ),
-                &[],
-            )?;
             let new_vals: Vec<String> = cols.iter().map(|c| format!("new.{c}")).collect();
             let old_vals: Vec<String> = cols.iter().map(|c| format!("old.{c}")).collect();
             let (new_vals, old_vals) = (new_vals.join(", "), old_vals.join(", "));
-            db.execute(
-                &format!(
-                    "CREATE TRIGGER {fts}_ai AFTER INSERT ON {table} BEGIN \
-                     INSERT INTO {fts}(rowid, {col_list}) VALUES (new.{pk}, {new_vals}); END"
+            let triggers = [
+                (
+                    format!("{fts}_ai"),
+                    format!(
+                        "AFTER INSERT ON {table} BEGIN \
+                         INSERT INTO {fts}(rowid, {col_list}) VALUES (new.{pk}, {new_vals}); END"
+                    ),
                 ),
-                &[],
-            )?;
-            db.execute(
-                &format!(
-                    "CREATE TRIGGER {fts}_ad AFTER DELETE ON {table} BEGIN \
-                     INSERT INTO {fts}({fts}, rowid, {col_list}) \
-                     VALUES ('delete', old.{pk}, {old_vals}); END"
+                (
+                    format!("{fts}_ad"),
+                    format!(
+                        "AFTER DELETE ON {table} BEGIN \
+                         INSERT INTO {fts}({fts}, rowid, {col_list}) \
+                         VALUES ('delete', old.{pk}, {old_vals}); END"
+                    ),
                 ),
-                &[],
-            )?;
-            db.execute(
-                &format!(
-                    "CREATE TRIGGER {fts}_au AFTER UPDATE ON {table} BEGIN \
-                     INSERT INTO {fts}({fts}, rowid, {col_list}) \
-                     VALUES ('delete', old.{pk}, {old_vals}); \
-                     INSERT INTO {fts}(rowid, {col_list}) VALUES (new.{pk}, {new_vals}); END"
+                (
+                    format!("{fts}_au"),
+                    format!(
+                        "AFTER UPDATE ON {table} BEGIN \
+                         INSERT INTO {fts}({fts}, rowid, {col_list}) \
+                         VALUES ('delete', old.{pk}, {old_vals}); \
+                         INSERT INTO {fts}(rowid, {col_list}) VALUES (new.{pk}, {new_vals}); END"
+                    ),
                 ),
-                &[],
-            )?;
-            db.execute(&format!("INSERT INTO {fts}({fts}) VALUES ('rebuild')"), &[])?;
+            ];
+            let mut stale = false;
+            if !present("table", &fts)? {
+                db.execute(
+                    &format!(
+                        "CREATE VIRTUAL TABLE {fts} USING fts5({col_list}, \
+                         content={table}, content_rowid={pk})"
+                    ),
+                    &[],
+                )?;
+                stale = true;
+            }
+            for (name, body) in &triggers {
+                if !present("trigger", name)? {
+                    db.execute(&format!("CREATE TRIGGER {name} {body}"), &[])?;
+                    stale = true;
+                }
+            }
+            if stale {
+                db.execute(&format!("INSERT INTO {fts}({fts}) VALUES ('rebuild')"), &[])?;
+            }
         }
     }
     Ok(())
@@ -427,6 +445,84 @@ mod tests {
         assert!(parse_query("   ").is_err());
         assert!(parse_query("-only -negative").is_err());
         assert!(parse_query("ok OR -bad").is_err());
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn fts_docs() -> crate::db::Db {
+        use crate::backend::Backend;
+        use crate::value::{ColType, Column, TableSchema};
+        let db = crate::db::Db::memory().unwrap();
+        db.migrate(
+            &TableSchema::new("docs")
+                .column(Column::new("id", ColType::Integer).primary())
+                .column(Column::new("title", ColType::Text)),
+        )
+        .unwrap();
+        setup(&db, "docs", "id", &["title"]).unwrap();
+        db
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn sqlite_fts_survives_a_table_rebuild_migration() {
+        use crate::backend::Backend;
+        use crate::migrate::{Migration, Migrator};
+        use crate::schema_diff::SchemaOp;
+        use crate::value::{ColType, Column};
+        let db = fts_docs();
+        db.insert("docs", &[("title", Value::Text("before".into()))], "id")
+            .unwrap();
+        // Nullability change: SQLite rebuilds the table (create/copy/drop/rename).
+        let m = Migrator::new().add(Migration::ops(
+            "0001_nullable_title",
+            "nullable_title",
+            vec![SchemaOp::AlterColumn {
+                table: "docs".into(),
+                from: Column::new("title", ColType::Text),
+                to: Column::new("title", ColType::Text).nullable(),
+            }],
+        ));
+        m.run(&db).unwrap();
+        db.insert("docs", &[("title", Value::Text("after".into()))], "id")
+            .unwrap();
+        assert_eq!(
+            search(&db, "docs", "id", &["title"], "before", 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            search(&db, "docs", "id", &["title"], "after", 5)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn sqlite_setup_repairs_missing_sync_triggers() {
+        use crate::backend::Backend;
+        let db = fts_docs();
+        db.execute("DROP TRIGGER _sutegi_fts_docs_ai", &[]).unwrap();
+        db.insert("docs", &[("title", Value::Text("orphan".into()))], "id")
+            .unwrap();
+        setup(&db, "docs", "id", &["title"]).unwrap();
+        // The missing row is re-indexed and the trigger is back.
+        assert_eq!(
+            search(&db, "docs", "id", &["title"], "orphan", 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        db.insert("docs", &[("title", Value::Text("fresh".into()))], "id")
+            .unwrap();
+        assert_eq!(
+            search(&db, "docs", "id", &["title"], "fresh", 5)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
