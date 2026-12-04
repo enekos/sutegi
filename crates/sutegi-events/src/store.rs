@@ -201,7 +201,8 @@ impl<B: Backend> EventStore<B> {
         Ok((aggregate, version))
     }
 
-    /// Store totals plus per-projection positions and lag, as JSON — wire it
+    /// Store totals plus per-projection positions, lag and health (failures,
+    /// parked, last error), as JSON — wire it
     /// into a `/__events` route.
     pub fn stats(&self) -> Result<Json, String> {
         let head = self.head()?;
@@ -216,7 +217,8 @@ impl<B: Backend> EventStore<B> {
         let projections = self
             .backend
             .query(
-                "SELECT name, position, updated_at FROM sutegi_projections ORDER BY name",
+                "SELECT name, position, updated_at, failures, last_error, parked_at \
+                 FROM sutegi_projections ORDER BY name",
                 &[],
             )?
             .iter()
@@ -229,6 +231,20 @@ impl<B: Backend> EventStore<B> {
                     ),
                     ("position", Json::int(position)),
                     ("lag", Json::int(head - position)),
+                    (
+                        "failures",
+                        Json::int(r.get("failures").and_then(Json::as_i64).unwrap_or(0)),
+                    ),
+                    (
+                        "parked",
+                        Json::Bool(r.get("parked_at").and_then(Json::as_i64).is_some()),
+                    ),
+                    (
+                        "last_error",
+                        r.get("last_error")
+                            .and_then(Json::as_str)
+                            .map_or(Json::Null, Json::str),
+                    ),
                 ])
             })
             .collect();
@@ -365,7 +381,10 @@ pub(crate) fn ensure_tables(backend: &dyn Backend) -> Result<(), String> {
             name TEXT PRIMARY KEY, \
             position BIGINT NOT NULL DEFAULT 0, \
             locked_at BIGINT, \
-            updated_at BIGINT NOT NULL DEFAULT 0)",
+            updated_at BIGINT NOT NULL DEFAULT 0, \
+            failures BIGINT NOT NULL DEFAULT 0, \
+            last_error TEXT, \
+            parked_at BIGINT)",
     ];
     for sql in TABLES {
         match backend.execute(sql, &[]) {
@@ -374,6 +393,27 @@ pub(crate) fn ensure_tables(backend: &dyn Backend) -> Result<(), String> {
             // catalog can raise a spurious duplicate error; the table exists
             // either way.
             Err(e) if e.contains("23505") || e.contains("already exists") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    // Checkpoint tables created before projections could park.
+    for (column, ddl) in [
+        ("failures", "failures BIGINT NOT NULL DEFAULT 0"),
+        ("last_error", "last_error TEXT"),
+        ("parked_at", "parked_at BIGINT"),
+    ] {
+        let probe = format!("SELECT {column} FROM sutegi_projections WHERE 1 = 0");
+        if backend.query(&probe, &[]).is_ok() {
+            continue;
+        }
+        match backend.execute(
+            &format!("ALTER TABLE sutegi_projections ADD COLUMN {ddl}"),
+            &[],
+        ) {
+            Ok(_) => {}
+            Err(e)
+                if e.contains("already exists")
+                    || e.to_ascii_lowercase().contains("duplicate column") => {}
             Err(e) => return Err(e),
         }
     }
@@ -625,6 +665,36 @@ mod tests {
             .and_then(|r| r.get("n").and_then(Json::as_i64))
             .unwrap();
         assert_eq!(total, 10);
+    }
+
+    #[test]
+    fn migrate_adds_the_parking_columns_to_an_old_checkpoint_table() {
+        let db = Db::memory().unwrap();
+        db.execute(
+            "CREATE TABLE sutegi_projections (name TEXT PRIMARY KEY, \
+             position BIGINT NOT NULL DEFAULT 0, locked_at BIGINT, \
+             updated_at BIGINT NOT NULL DEFAULT 0)",
+            &[],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sutegi_projections (name, position) VALUES ('p', 4)",
+            &[],
+        )
+        .unwrap();
+        let store = EventStore::new(db.clone());
+        store.migrate().unwrap();
+        store.migrate().unwrap();
+        let row = db
+            .query_one(
+                "SELECT position, failures, last_error, parked_at FROM sutegi_projections",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.get("position").and_then(Json::as_i64), Some(4));
+        assert_eq!(row.get("failures").and_then(Json::as_i64), Some(0));
+        assert_eq!(row.get("parked_at"), Some(&Json::Null));
     }
 
     #[test]

@@ -140,6 +140,26 @@ fn event_sourcing_over_postgres() {
     assert!(failed.is_err());
     assert_eq!(store.version("account:1").unwrap(), 2); // rolled back
 
+    // --- a handler stuck on one event parks, and resumes in order ---
+    let mut picky = Projections::new(pg.clone()).park_after(2);
+    picky.register("picky", |e, _| match e.position {
+        1 => Err("stuck".to_string()),
+        _ => Ok(()),
+    });
+    picky.migrate().unwrap();
+    assert!(picky.tick("picky").is_err());
+    assert!(picky.tick("picky").unwrap_err().contains("parked"));
+    let status = picky.status("picky").unwrap();
+    assert!(status.is_parked());
+    assert_eq!((status.position, status.failures), (0, 2));
+    assert_eq!(picky.tick("picky").unwrap(), 0, "parked ticks do nothing");
+    assert!(picky.resume("picky").unwrap());
+    assert!(
+        picky.tick("picky").is_err(),
+        "resumed: retries the same event"
+    );
+    assert_eq!(picky.position("picky").unwrap(), 0);
+
     let stats = store.stats().unwrap();
     assert_eq!(stats.get("head").and_then(Json::as_i64), Some(head));
     assert_eq!(

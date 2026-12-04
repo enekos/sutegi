@@ -185,6 +185,51 @@ fn a_poison_job_whose_worker_died_is_dead_lettered_by_the_claim() {
 }
 
 #[test]
+fn a_job_outliving_its_visibility_timeout_is_renewed_not_dead_lettered() {
+    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pg) = store() else {
+        eprintln!("skipping: SUTEGI_PG_TEST_URL not set");
+        return;
+    };
+    pg.execute("DROP TABLE IF EXISTS sutegi_jobs", &[]).unwrap();
+
+    let runs = Arc::new(AtomicU32::new(0));
+    let mut queue = Queue::new(pg.clone()).visibility_timeout(Duration::from_millis(300));
+    let seen = Arc::clone(&runs);
+    queue.register("slow", move |_job| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1_000));
+        Ok(())
+    });
+    queue.migrate().unwrap();
+    queue.dispatch("slow", Json::Null).unwrap();
+
+    let queue = Arc::new(queue);
+    let runner = Arc::clone(&queue);
+    let worker = std::thread::spawn(move || runner.run_once().unwrap());
+    assert!(
+        wait_until(|| runs.load(Ordering::SeqCst) == 1),
+        "worker claimed"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_millis(1_000);
+    while std::time::Instant::now() < deadline {
+        assert!(
+            !queue.run_once().unwrap(),
+            "a live worker's job was reclaimed or dead-lettered"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(worker.join().unwrap());
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert!(queue.failed(10).unwrap().is_empty());
+    assert_eq!(
+        queue.stats().unwrap().get("total").and_then(Json::as_i64),
+        Some(0)
+    );
+    pg.execute("DROP TABLE sutegi_jobs", &[]).unwrap();
+}
+
+#[test]
 fn dedupe_keys_and_named_queues_behave_as_on_sqlite() {
     let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(pg) = store() else {

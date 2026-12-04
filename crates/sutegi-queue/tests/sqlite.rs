@@ -422,6 +422,87 @@ fn a_heartbeat_keeps_a_long_job_from_being_stolen() {
     assert_eq!(count(&db, "SELECT COUNT(*) AS n FROM sutegi_jobs"), 0);
 }
 
+/// Runs `slow` (which sleeps `run` without ever heartbeating) on one worker
+/// while a second worker polls; returns how often the handler ran.
+fn outlive_the_lease(q: Queue, run: Duration) -> (Arc<Queue>, u32) {
+    let runs = Arc::new(AtomicU32::new(0));
+    let mut q = q;
+    let seen = Arc::clone(&runs);
+    q.register("slow", move |_job| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(run);
+        Ok(())
+    });
+    q.dispatch("slow", Json::Null).expect("dispatch");
+    let q = Arc::new(q);
+    let runner = Arc::clone(&q);
+    let worker = std::thread::spawn(move || runner.run_once().expect("run"));
+    assert!(
+        wait_until(|| runs.load(Ordering::SeqCst) == 1),
+        "worker claimed"
+    );
+    // Poll well past several visibility timeouts while the handler runs.
+    let deadline = std::time::Instant::now() + run;
+    while std::time::Instant::now() < deadline {
+        assert!(
+            !q.run_once().expect("run"),
+            "a live worker's job was reclaimed or dead-lettered"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(worker.join().expect("join"));
+    let n = runs.load(Ordering::SeqCst);
+    (q, n)
+}
+
+#[test]
+fn a_job_outliving_its_visibility_timeout_is_renewed_not_dead_lettered() {
+    let tmp = TempDb::new("renew");
+    let db = tmp.open();
+    let q = Queue::new(db.clone()).visibility_timeout(Duration::from_millis(250));
+    q.migrate().expect("migrate");
+    // max_attempts = 1 (the default): one expiry would dead-letter it. The
+    // margins leave a loaded CI runner room to schedule each renewal.
+    let (q, runs) = outlive_the_lease(q, Duration::from_millis(1_000));
+    assert_eq!(runs, 1, "the job ran exactly once");
+    assert!(
+        q.failed(10).expect("failed").is_empty(),
+        "not dead-lettered"
+    );
+    assert_eq!(count(&db, "SELECT COUNT(*) AS n FROM sutegi_jobs"), 0);
+}
+
+#[test]
+fn a_worker_that_dies_holding_its_last_attempt_is_dead_lettered_after_expiry() {
+    let tmp = TempDb::new("truly-dead");
+    let db = tmp.open();
+    let runs = Arc::new(AtomicU32::new(0));
+    let mut q = Queue::new(db.clone()).visibility_timeout(Duration::from_millis(30));
+    let seen = Arc::clone(&runs);
+    q.register("work", move |_job| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    q.migrate().expect("migrate");
+    let id = q.dispatch("work", Json::Null).expect("dispatch");
+    // A claim that is never renewed nor settled: the process is gone.
+    db.execute(
+        "UPDATE sutegi_jobs SET locked_at = ?, attempts = 1 WHERE id = ?",
+        &[Value::Int(now_ms()), Value::Int(id)],
+    )
+    .expect("lock");
+    assert!(!q.run_once().expect("run"), "still inside the lease");
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(q.run_once().expect("run"), "expired lease taken off");
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    let failed = q.failed(10).expect("failed");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(
+        failed[0].get("last_error").and_then(Json::as_str),
+        Some("exceeded max_attempts (worker died)")
+    );
+}
+
 #[test]
 fn concurrent_workers_run_each_job_exactly_once() {
     let (_tmp, db, mut q) = queue("concurrency");

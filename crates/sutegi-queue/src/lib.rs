@@ -11,16 +11,25 @@
 //! timeout — **at-least-once** delivery. Retries, delays and priorities are
 //! columns, not in-memory timers, so a restart forgets nothing.
 //!
-//! A worker death spends an attempt like any failure: when the lease of a job
-//! whose budget is already used up expires, the next claim dead-letters it
+//! While a handler runs, its worker **renews the lease** on its own (every
+//! third of the visibility timeout), so a lease only expires when the worker
+//! is really gone — killed, aborted, or stalled past the whole window. An
+//! expired lease therefore means "worker died", and a worker death spends an
+//! attempt like any failure: when the lease of a job whose budget is already
+//! used up expires, the next claim dead-letters it
 //! (`last_error = "exceeded max_attempts (worker died)"`) instead of running a
 //! poison job forever. Give jobs that must survive a crash `max_attempts > 1`.
 //!
-//! Every write a worker makes after claiming — heartbeat and settle — is
-//! fenced on its lease (`attempts` + `locked_at`, both rewritten by each
+//! Every write a worker makes after claiming — renewal, heartbeat and settle —
+//! is fenced on its lease (`attempts` + `locked_at`, both rewritten by each
 //! claim), so a worker that outlived its visibility timeout can't delete,
 //! unlock, extend or fail a row another worker has since reclaimed. Its late
-//! writes match nothing and are logged as a lost lease.
+//! writes match nothing and are logged as a lost lease. The one exception is
+//! a worker that merely *stalled*: if its row was dead-lettered by expiry and
+//! nobody has touched it since (the dead letter keeps the expired lease), the
+//! worker's real outcome replaces the "worker died" guess — a success deletes
+//! the row instead of leaving a finished job in the dead letter for
+//! [`Queue::retry`] to run twice.
 
 //!
 //! How the claim stays exclusive differs by backend, and that is the *only*
@@ -60,16 +69,17 @@
 //!
 //! ## Long jobs
 //!
-//! The visibility timeout is a crash-recovery window, not a deadline — but a
-//! job that outruns it gets picked up *twice*. Either raise
-//! [`Queue::visibility_timeout`] past the worst-case runtime, or call
-//! [`JobCtx::heartbeat`] from inside the handler, which pushes the window
-//! forward while the work is still alive. Handlers that loop should also check
-//! [`JobCtx::should_stop`] so shutdown doesn't wait for them.
+//! The visibility timeout is a crash-recovery window, not a deadline: the
+//! worker keeps renewing the lease for as long as the handler runs, so a long
+//! job is neither reclaimed nor dead-lettered while it is alive.
+//! [`JobCtx::heartbeat`] renews on demand and reports a lost lease to the
+//! handler. Handlers that loop should check [`JobCtx::should_stop`], which
+//! turns true on shutdown *and* once the lease is lost, so neither waits for
+//! them.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -117,8 +127,7 @@ pub struct JobCtx<'a> {
     payload: &'a Json,
     store: &'a Store,
     stop: &'a AtomicBool,
-    /// The `locked_at` this worker's lease currently holds; heartbeats move it.
-    lease: &'a AtomicI64,
+    lease: &'a Lease,
 }
 
 impl JobCtx<'_> {
@@ -133,43 +142,27 @@ impl JobCtx<'_> {
         self.attempts >= self.max_attempts
     }
 
-    /// Push the visibility window forward: the job is still alive. Call this
-    /// from long handlers, or a second worker will reclaim the row while the
-    /// first is still working.
+    /// Push the visibility window forward now. The worker already renews the
+    /// lease in the background while the handler runs, so this is optional —
+    /// call it when the handler wants to *know* it still owns the job before
+    /// an irreversible step.
     ///
     /// # Errors
     ///
-    /// A store error, or a **lost lease**: the window already expired and
-    /// another worker reclaimed the job. The handler should stop — whatever
-    /// it returns afterwards is discarded, since the row is no longer its own.
+    /// A store error, or a **lost lease**: the window expired (the worker
+    /// stalled past it) and the job was reclaimed or dead-lettered. The
+    /// handler should stop — what it returns afterwards is only applied if the
+    /// row is still this attempt's dead letter.
     pub fn heartbeat(&self) -> Result<(), String> {
-        let held = self.lease.load(Ordering::Relaxed);
-        let now = now_ms().max(held);
-        let n = self.store.execute(
-            "UPDATE sutegi_jobs SET locked_at = ? \
-             WHERE id = ? AND attempts = ? AND locked_at = ?",
-            &[
-                Value::Int(now),
-                Value::Int(self.id),
-                Value::Int(self.attempts),
-                Value::Int(held),
-            ],
-        )?;
-        if n == 0 {
-            return Err(format!(
-                "lease lost: job {} was reclaimed by another worker",
-                self.id
-            ));
-        }
-        self.lease.store(now, Ordering::Relaxed);
-        Ok(())
+        self.lease.renew(self.store, self.id, self.attempts)
     }
 
-    /// True once the worker pool has been asked to shut down. Long loops should
-    /// check this and return early — returning `Err` schedules a retry, which
-    /// is usually what you want for interrupted work.
+    /// True once the worker pool has been asked to shut down, or once this
+    /// job's lease was lost. Long loops should check this and return early —
+    /// returning `Err` schedules a retry, which is usually what you want for
+    /// interrupted work.
     pub fn should_stop(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        self.stop.load(Ordering::Relaxed) || self.lease.is_lost()
     }
 }
 
@@ -480,7 +473,11 @@ impl Queue {
         let span = otel::consumer(&job.name, queue, job.id, job.attempts, &inherited);
         let started = Instant::now();
         let result = match self.handlers.get(&job.name) {
-            Some(handler) => {
+            Some(handler) => thread::scope(|scope| {
+                // Renews the lease while the handler runs. Dropping it signals
+                // the renewal thread to finish; the scope joins that thread
+                // before `settle` reads the lease.
+                let _renewal = Renewal::start(scope, &self.store, &job, self.renew_every());
                 let ctx = JobCtx {
                     id: job.id,
                     name: &job.name,
@@ -499,7 +496,7 @@ impl Queue {
                     Ok(r) => r,
                     Err(_) => Err(format!("handler for '{}' panicked", job.name)),
                 }
-            }
+            }),
             None => Err(format!("no handler registered for job '{}'", job.name)),
         };
         let ms = started.elapsed().as_millis();
@@ -528,14 +525,23 @@ impl Queue {
         Ok(true)
     }
 
+    /// How often a running job's lease is renewed: three chances per window,
+    /// so one slow store round-trip doesn't cost the lease.
+    fn renew_every(&self) -> Duration {
+        (self.visibility_timeout / 3).max(Duration::from_millis(1))
+    }
+
     /// Claim the next ready job in `queue`. One statement, so the claim is
     /// atomic on both backends.
     ///
     /// A row whose lease expired with its attempt budget already spent belongs
     /// to a worker that died mid-job (abort, OOM kill, segfault) on its last
-    /// try — no handler ever reached `settle`. Running it again would loop a
-    /// poison job forever, so the same `UPDATE` dead-letters it instead. Every
-    /// `CASE` reads the row as it was before the update, on both dialects.
+    /// try — live workers renew their lease, so no handler is still running.
+    /// Running it again would loop a poison job forever, so the same `UPDATE`
+    /// dead-letters it instead. The dead letter keeps the expired `locked_at`
+    /// so a worker that only stalled can still land its real outcome (see
+    /// [`settle`](Queue::settle)). Every `CASE` reads the row as it was before
+    /// the update, on both dialects.
     fn claim(&self, queue: &str) -> Result<Claim, String> {
         let now = now_ms();
         let cutoff = now - self.visibility_timeout.as_millis() as i64;
@@ -549,7 +555,7 @@ impl Queue {
         };
         let sql = format!(
             "UPDATE sutegi_jobs SET \
-               locked_at = CASE WHEN attempts >= max_attempts THEN NULL \
+               locked_at = CASE WHEN attempts >= max_attempts THEN locked_at \
                                 ELSE CAST(? AS BIGINT) END, \
                failed_at = CASE WHEN attempts >= max_attempts THEN CAST(? AS BIGINT) \
                                 ELSE NULL END, \
@@ -598,7 +604,7 @@ impl Queue {
             attempts: int("attempts", 1),
             max_attempts: int("max_attempts", 1),
             trace: row.get("trace").and_then(Json::as_str).map(str::to_string),
-            lease: AtomicI64::new(int("locked_at", now)),
+            lease: Lease::new(int("locked_at", now)),
         }))
     }
 
@@ -609,35 +615,49 @@ impl Queue {
     /// timeout expired and another worker reclaimed the row, nothing matches:
     /// the late result is dropped and logged, never applied over the new
     /// owner's run — and it is not a worker error.
+    ///
+    /// If instead the expiry dead-lettered the row (last attempt) and it still
+    /// holds this lease, the worker only stalled: its real outcome is the
+    /// honest one, so a success deletes the dead letter and a failure replaces
+    /// the "worker died" guess with the handler's error.
     fn settle(&self, job: &Claimed, result: Result<(), String>) -> Result<(), String> {
         const FENCE: &str = "id = ? AND attempts = ? AND locked_at = ?";
         let fence = [
             Value::Int(job.id),
             Value::Int(job.attempts),
-            Value::Int(job.lease.load(Ordering::Relaxed)),
+            Value::Int(job.lease.held()),
         ];
-        let (sql, mut params) = match result {
-            Ok(()) => (format!("DELETE FROM sutegi_jobs WHERE {FENCE}"), vec![]),
+        let (op, mut params) = match result {
+            Ok(()) => ("DELETE FROM sutegi_jobs".to_string(), vec![]),
             Err(err) if job.attempts >= job.max_attempts => (
-                format!(
-                    "UPDATE sutegi_jobs SET failed_at = ?, locked_at = NULL, \
-                     last_error = ? WHERE {FENCE}"
-                ),
+                "UPDATE sutegi_jobs SET failed_at = ?, locked_at = NULL, last_error = ?"
+                    .to_string(),
                 vec![Value::Int(now_ms()), Value::Text(err)],
             ),
             Err(err) => {
                 let backoff = self.retry_backoff.as_millis() as i64 * job.attempts.max(1);
                 (
-                    format!(
-                        "UPDATE sutegi_jobs SET locked_at = NULL, last_error = ?, \
-                         run_at = ? WHERE {FENCE}"
-                    ),
+                    "UPDATE sutegi_jobs SET locked_at = NULL, last_error = ?, run_at = ?"
+                        .to_string(),
                     vec![Value::Text(err), Value::Int(now_ms() + backoff)],
                 )
             }
         };
         params.extend(fence);
-        if self.store.execute(&sql, &params)? == 0 {
+        let live = format!("{op} WHERE {FENCE} AND failed_at IS NULL");
+        if self.store.execute(&live, &params)? > 0 {
+            return Ok(());
+        }
+        let expired = format!("{op} WHERE {FENCE} AND failed_at IS NOT NULL");
+        if self.store.execute(&expired, &params)? > 0 {
+            sutegi_log::warn!(
+                "queue",
+                "worker stalled past its visibility timeout; its result replaced the dead letter",
+                job = job.name,
+                job_id = job.id,
+                attempt = job.attempts
+            );
+        } else {
             sutegi_log::warn!(
                 "queue",
                 "lease lost: job was reclaimed after its visibility timeout; result dropped",
@@ -857,9 +877,127 @@ struct Claimed {
     attempts: i64,
     max_attempts: i64,
     trace: Option<String>,
-    /// The `locked_at` written by this claim (or this worker's last
-    /// heartbeat). With `attempts`, it fences every later write to the row.
-    lease: AtomicI64,
+    lease: Lease,
+}
+
+/// The lease a worker holds on a claimed row: the `locked_at` written by the
+/// claim or its latest renewal, which with `attempts` fences every later write.
+///
+/// The background renewal and [`JobCtx::heartbeat`] both move it, so a renewal
+/// holds the lock across its fenced `UPDATE`: two renewals racing on the same
+/// old value would otherwise see the loser's zero-row update as a lost lease.
+struct Lease {
+    held: Mutex<i64>,
+    lost: AtomicBool,
+}
+
+impl Lease {
+    fn new(locked_at: i64) -> Lease {
+        Lease {
+            held: Mutex::new(locked_at),
+            lost: AtomicBool::new(false),
+        }
+    }
+
+    fn held(&self) -> i64 {
+        // An i64 has no invariant a panicking holder could have broken.
+        *self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
+    /// Move the lease to now. Matches only a live row still holding this
+    /// lease, so it never revives a dead letter or extends a reclaimed job.
+    fn renew(&self, store: &Store, id: i64, attempts: i64) -> Result<(), String> {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms().max(*held);
+        let n = store.execute(
+            "UPDATE sutegi_jobs SET locked_at = ? \
+             WHERE id = ? AND attempts = ? AND locked_at = ? AND failed_at IS NULL",
+            &[
+                Value::Int(now),
+                Value::Int(id),
+                Value::Int(attempts),
+                Value::Int(*held),
+            ],
+        )?;
+        if n == 0 {
+            self.lost.store(true, Ordering::Relaxed);
+            return Err(format!(
+                "lease lost: job {id} expired and was reclaimed or dead-lettered"
+            ));
+        }
+        *held = now;
+        Ok(())
+    }
+}
+
+/// The background half of a lease: a scoped thread renewing it every
+/// `every` until this guard drops (the handler returned or panicked) or the
+/// lease is lost. Stopping is a condvar signal, so a finished job never waits
+/// out a renewal interval.
+struct Renewal {
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Renewal {
+    fn start<'scope, 'env: 'scope>(
+        scope: &'scope thread::Scope<'scope, 'env>,
+        store: &'env Store,
+        job: &'env Claimed,
+        every: Duration,
+    ) -> Renewal {
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let signal = Arc::clone(&done);
+        scope.spawn(move || {
+            let (lock, cv) = &*signal;
+            loop {
+                let finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (finished, _) = cv
+                    .wait_timeout_while(finished, every, |f| !*f)
+                    .unwrap_or_else(|e| e.into_inner());
+                if *finished {
+                    return;
+                }
+                // Don't hold the signal across the round-trip: the handler's
+                // return should not wait on a slow store to say "stop".
+                drop(finished);
+                match job.lease.renew(store, job.id, job.attempts) {
+                    Ok(()) => {}
+                    Err(e) if job.lease.is_lost() => {
+                        sutegi_log::warn!(
+                            "queue",
+                            "lease lost while the handler was running",
+                            job = job.name,
+                            job_id = job.id,
+                            error = e
+                        );
+                        return;
+                    }
+                    // A store hiccup: the lease is still ours until it expires,
+                    // and the next tick tries again.
+                    Err(e) => sutegi_log::warn!(
+                        "queue",
+                        "lease renewal failed; retrying",
+                        job = job.name,
+                        job_id = job.id,
+                        error = e
+                    ),
+                }
+            }
+        });
+        Renewal { done }
+    }
+}
+
+impl Drop for Renewal {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.done;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
+    }
 }
 
 const MAX_TRACE_BYTES: usize = 2048;
@@ -1045,7 +1183,7 @@ mod tests {
         let r = row(&q, a.id).expect("row");
         assert_eq!(
             r.get("locked_at").and_then(Json::as_i64),
-            Some(b.lease.load(Ordering::Relaxed)),
+            Some(b.lease.held()),
             "A's late failure unlocked B's running job"
         );
         assert_eq!(r.get("last_error"), Some(&Json::Null));
@@ -1077,19 +1215,76 @@ mod tests {
         };
         let err = ctx(&a).expect_err("A no longer holds the lease");
         assert!(err.contains("lease lost"), "got: {err}");
-        let held = b.lease.load(Ordering::Relaxed);
+        let held = b.lease.held();
         let locked = row(&q, b.id).and_then(|r| r.get("locked_at").and_then(Json::as_i64));
         assert_eq!(locked, Some(held), "A's heartbeat moved B's lease");
 
         // B's heartbeat works, and settle follows the moved lease.
         std::thread::sleep(Duration::from_millis(2));
         ctx(&b).expect("B holds the lease");
-        assert!(b.lease.load(Ordering::Relaxed) > held);
+        assert!(b.lease.held() > held);
         q.settle(&b, Ok(())).expect("settle");
         assert!(
             row(&q, b.id).is_none(),
             "settle must use the heartbeat's lease"
         );
+    }
+
+    /// Worker A claims the last attempt, stalls past its lease without
+    /// renewing (a GC-style pause), and the next claim dead-letters the row.
+    fn stalled_last_attempt(tag: &str) -> (TempDb, Queue, Claimed) {
+        let path = std::env::temp_dir()
+            .join(format!("sutegi-queue-unit-{tag}-{}.db", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let tmp = TempDb(path);
+        drop(TempDb(tmp.0.clone()));
+        let db = sutegi_orm::db::Db::open(&tmp.0).expect("open db");
+        let q = Queue::new(db).visibility_timeout(Duration::from_millis(30));
+        q.migrate().expect("migrate");
+        q.dispatch("job", Json::Null).expect("dispatch");
+        let Claim::Run(a) = q.claim(DEFAULT_QUEUE).expect("claim") else {
+            panic!("A should claim");
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        let Claim::DeadLettered { id, .. } = q.claim(DEFAULT_QUEUE).expect("claim") else {
+            panic!("the expired last attempt should be dead-lettered");
+        };
+        assert_eq!(id, a.id);
+        (tmp, q, a)
+    }
+
+    #[test]
+    fn a_stalled_workers_late_success_clears_its_own_dead_letter() {
+        let (_tmp, q, a) = stalled_last_attempt("late-ok");
+        q.settle(&a, Ok(())).expect("settle");
+        assert!(
+            row(&q, a.id).is_none(),
+            "the job succeeded; leaving it dead-lettered invites a second run via retry()"
+        );
+    }
+
+    #[test]
+    fn a_stalled_workers_late_failure_replaces_the_worker_died_guess() {
+        let (_tmp, q, a) = stalled_last_attempt("late-err");
+        q.settle(&a, Err("real cause".into())).expect("settle");
+        let r = row(&q, a.id).expect("still dead-lettered");
+        assert_eq!(
+            r.get("last_error").and_then(Json::as_str),
+            Some("real cause")
+        );
+        assert!(r.get("failed_at").and_then(Json::as_i64).is_some());
+    }
+
+    #[test]
+    fn a_late_settle_never_touches_a_dead_letter_that_was_retried() {
+        let (_tmp, q, a) = stalled_last_attempt("late-retried");
+        assert!(q.retry(a.id, 1).expect("retry"));
+        let Claim::Run(b) = q.claim(DEFAULT_QUEUE).expect("claim") else {
+            panic!("the revived job should be claimable");
+        };
+        q.settle(&a, Ok(())).expect("no-op");
+        assert!(row(&q, b.id).is_some(), "A's late success deleted B's run");
     }
 
     #[test]
