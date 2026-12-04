@@ -28,7 +28,7 @@
 
 use crate::message::Email;
 use sutegi_json::Json;
-use sutegi_template::Templates;
+use sutegi_template::{Templates, sanitize_url};
 
 /// The default outer layout. Replace it with [`Theme::layout`]; the context
 /// exposes `app_name`, `logo_url`, `footer`, the color/font fields under
@@ -110,9 +110,12 @@ impl Theme {
         self
     }
 
-    /// Show a logo image in the header instead of the app name.
+    /// Show a logo image in the header instead of the app name. A URL with
+    /// a scheme other than `http`, `https`, `mailto` or `tel` (say
+    /// `javascript:` or `data:`) is replaced by `about:invalid` — see
+    /// [`sutegi_template::sanitize_url`].
     pub fn logo_url(mut self, url: &str) -> Theme {
-        self.logo_url = Some(url.to_string());
+        self.logo_url = Some(sanitize_url(url).into_owned());
         self
     }
 
@@ -191,11 +194,13 @@ impl MailMessage {
     }
 
     /// The call-to-action button. The URL is also repeated as a plain link
-    /// under the content (button-less clients, text part).
+    /// under the content (button-less clients, text part). A URL with a
+    /// scheme other than `http`, `https`, `mailto` or `tel` is replaced by
+    /// `about:invalid` in both parts — see [`sutegi_template::sanitize_url`].
     pub fn action(mut self, label: &str, url: &str) -> MailMessage {
         self.blocks.push(Block::Action {
             label: label.to_string(),
-            url: url.to_string(),
+            url: sanitize_url(url).into_owned(),
         });
         self
     }
@@ -368,6 +373,31 @@ mod tests {
         assert!(!html.contains("<img onerror"));
         assert!(html.contains("&lt;img onerror"));
         assert!(html.contains("X &lt;script&gt;"));
+    }
+
+    #[test]
+    fn dangerous_urls_never_reach_href_or_src() {
+        let (_, text, html) = Theme::new("X")
+            .logo_url("javascript:alert(1)")
+            .message()
+            .subject("s")
+            .action("Go", " JavaScript:alert(document.cookie)")
+            .render()
+            .unwrap();
+        for part in [&text, &html] {
+            assert!(!part.to_lowercase().contains("javascript:"), "{part}");
+        }
+        assert!(html.contains("href=\"about:invalid\""));
+        assert!(html.contains("src=\"about:invalid\""));
+        assert!(text.contains("Go:\nabout:invalid"));
+        // A custom layout gets the same attribute-level check.
+        let theme = Theme::new("X").layout("<a href=\"{{ footer }}\">{!! content !!}</a>");
+        let theme = Theme {
+            footer: Some("javascript:alert(1)".to_string()),
+            ..theme
+        };
+        let (_, _, html) = theme.message().subject("s").line("l").render().unwrap();
+        assert!(html.starts_with("<a href=\"about:invalid\">"), "{html}");
     }
 
     #[test]

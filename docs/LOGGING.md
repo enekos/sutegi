@@ -20,9 +20,20 @@ log::warn!("llm", "call failed", provider = "gemini", ms = elapsed, error = %err
   not `"ms":"812"`). Any `ToValue` works: strings, integers, floats, `bool`,
   `Option<T>`.
 - `key = %value` formats anything `Display` (errors, ids, paths).
-- Values are clipped at 4 KiB. A field whose name ends in `password`,
-  `passwd`, `secret`, `token`, `authorization`, `cookie`, `api_key` or
-  `apikey` is written as `[redacted]`, wherever it came from.
+- Values are clipped at 4 KiB. A field whose name names a secret is written
+  as `[redacted]`, wherever it came from. The name is normalised first
+  (lowercase, camelCase split, `-` `.` → `_`, so `X-Api-Key` is
+  `x_api_key`); it is secret when a segment is `password`, `passwd`,
+  `passphrase`, `secret`, `token`, `authorization`, `cookie`, `jwt`,
+  `session`, `credential(s)`, or a pair `api_key` / `private_key` /
+  `access_key`, or when it ends, separators removed, in `token`, `secret`,
+  `apikey`, `password`, `cookie`, … (`csrftoken`). A last segment that
+  describes the value — `count`, `len`, `size`, `type`, `ttl`, `expires`,
+  `at`, `name`, … — keeps it visible: `token_count`, `session_ttl`. Plurals
+  (`input_tokens`) count things and stay visible. See `sutegi_log::is_secret`.
+- The text format escapes newlines, other control characters (ESC) and
+  bidirectional overrides in the message, target, keys and values, so a
+  logged value can never start a forged line or recolour the terminal.
 
 What happens to one event:
 

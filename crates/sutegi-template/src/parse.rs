@@ -15,6 +15,8 @@ pub(crate) enum Node {
         path: Path,
         filters: Vec<Filter>,
         raw: bool,
+        /// Opens a URL attribute value: scheme-checked before escaping.
+        url: bool,
         line: usize,
     },
     If {
@@ -200,13 +202,14 @@ impl Parser {
             }
             match lexed.tok {
                 Tok::Text(t) => nodes.push(Node::Text(t)),
-                Tok::Interp { expr, raw } => {
+                Tok::Interp { expr, raw, url } => {
                     let (path, filters) =
                         parse_interp(&expr).map_err(|e| TemplateError::at(line, e))?;
                     nodes.push(Node::Interp {
                         path,
                         filters,
                         raw,
+                        url,
                         line,
                     });
                 }

@@ -674,3 +674,150 @@ fn templates_are_shareable_across_threads() {
         }
     });
 }
+
+#[test]
+fn json_filter_output_is_script_safe() {
+    let c = ctx(vec![(
+        "data",
+        Json::obj(vec![(
+            "bio",
+            Json::str("</script><script>alert(1)</script> & 'q' \u{2028}\u{2029}"),
+        )]),
+    )]);
+    let out = render("<script>var d = {!! data | json !!};</script>", &c);
+    assert_eq!(
+        out,
+        "<script>var d = {\"bio\":\"\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\
+         \\u003c/script\\u003e \\u0026 \\u0027q\\u0027 \\u2028\\u2029\"};</script>"
+    );
+    assert_eq!(out.matches("</script>").count(), 1);
+}
+
+#[test]
+fn url_attributes_reject_dangerous_schemes() {
+    let evil = [
+        "javascript:alert(1)",
+        "JavaScript:alert(1)",
+        "  javascript:alert(1)",
+        "java\tscript:alert(1)",
+        "java\nscript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "vbscript:msgbox(1)",
+        ":alert(1)",
+    ];
+    for u in evil {
+        let c = ctx(vec![("u", Json::str(u))]);
+        for src in [
+            "<a href=\"{{ u }}\">x</a>",
+            "<a class=\"b\" HREF = '{{ u }}'>x</a>",
+            "<img src={{ u }}>",
+            "<form action=\"{{ u }}\"><button formaction=\"{{ u }}\">",
+            "<svg><a xlink:href=\"{{ u }}\"></a></svg>",
+            "<a href=\"@if(u){{ u }}@endif\">x</a>",
+            "<a href=\"@if(nope)/x@else{{ u }}@endif\">x</a>",
+            "<a href=\"{{ nope }}{{ u }}\">x</a>",
+        ] {
+            let out = render(src, &c);
+            assert!(
+                !out.to_lowercase().contains("script:"),
+                "{src} / {u:?} → {out}"
+            );
+            assert!(!out.contains("data:"), "{src} / {u:?} → {out}");
+            assert!(out.contains("about:invalid"), "{src} / {u:?} → {out}");
+        }
+    }
+    let ok = [
+        "https://x.test/a?b=1&c=2",
+        "http://x.test",
+        "mailto:a@b.test",
+        "tel:+34600000000",
+        "/relative/path",
+        "relative",
+        "?q=1",
+        "#frag",
+        "//cdn.test/x.png",
+        "",
+    ];
+    for u in ok {
+        let c = ctx(vec![("u", Json::str(u))]);
+        let out = render("<a href=\"{{ u }}\">", &c);
+        assert_eq!(
+            out,
+            format!("<a href=\"{}\">", sutegi_template::html_escape(u))
+        );
+    }
+    // Only the scheme position is checked: a query value may hold a colon,
+    // and text outside a URL attribute is just text.
+    let c = ctx(vec![("u", Json::str("javascript:alert(1)"))]);
+    assert_eq!(
+        render("<a href=\"/s?q={{ u }}\" title=\"{{ u }}\">{{ u }}</a>", &c),
+        "<a href=\"/s?q=javascript:alert(1)\" title=\"javascript:alert(1)\">javascript:alert(1)</a>"
+    );
+    assert_eq!(
+        render("href=\"x\" {{ u }}", &c),
+        "href=\"x\" javascript:alert(1)"
+    );
+    assert_eq!(render("{{ u | safe_url }}", &c), "about:invalid");
+    assert_eq!(
+        sutegi_template::sanitize_url("javascript:alert(1)"),
+        "about:invalid"
+    );
+    assert!(sutegi_template::is_safe_url("https://x.test"));
+}
+
+#[test]
+fn quoted_close_delimiters_do_not_end_an_interpolation() {
+    let c = ctx(vec![]);
+    assert_eq!(render("[{{ x | default(\"}}\") }}]", &c), "[}}]");
+    assert_eq!(render("[{!! x | default('!!}') !!}]", &c), "[!!}]");
+    assert_eq!(render("[{{- x | default(\"-}}\") -}} ]", &c), "[-}}]");
+}
+
+#[test]
+fn exponential_section_fan_out_hits_the_render_budget() {
+    let mut page = String::from("@extends(layout)");
+    for i in 0..30 {
+        page.push_str(&format!(
+            "@section(s{i})@yield(s{n})@yield(s{n})@endsection",
+            n = i + 1
+        ));
+    }
+    page.push_str("@section(s30)x@endsection");
+    let t = registry(&[("layout", "@yield(s0)"), ("page", &page)]);
+    let err = t.render("page", &ctx(vec![])).unwrap_err().to_string();
+    assert!(err.contains("budget"), "{err}");
+}
+
+#[test]
+fn exponential_include_fan_out_hits_the_render_budget() {
+    let mut pairs: Vec<(String, String)> = (0..30)
+        .map(|i| {
+            (
+                format!("p{i}"),
+                format!("@include(p{n})@include(p{n})", n = i + 1),
+            )
+        })
+        .collect();
+    pairs.push(("p30".to_string(), "leaf".to_string()));
+    let mut t = Templates::new();
+    for (name, src) in &pairs {
+        t.add(name, src).unwrap();
+    }
+    let err = t.render("p0", &ctx(vec![])).unwrap_err().to_string();
+    assert!(err.contains("budget"), "{err}");
+}
+
+#[test]
+fn huge_output_hits_the_render_budget() {
+    let big = Json::str("x".repeat(1 << 20));
+    let items = Json::arr((0..64).map(Json::int).collect());
+    let c = ctx(vec![("big", big), ("items", items)]);
+    let err = Template::compile(
+        "@foreach(items as a)@foreach(items as b){{ big }}@endforeach@endforeach",
+    )
+    .unwrap()
+    .render(&c)
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("budget"), "{err}");
+}

@@ -148,7 +148,7 @@ impl<'a> Value<'a> {
                 let bare = !s.is_empty()
                     && !s
                         .chars()
-                        .any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '=');
+                        .any(|c| c.is_whitespace() || needs_escape(c) || c == '"' || c == '=');
                 if bare {
                     out.push_str(s);
                 } else {
@@ -423,12 +423,12 @@ impl Record {
         out.push(' ');
         out.push_str(self.level.tag());
         out.push(' ');
-        out.push_str(&self.target);
+        push_text_escaped(&mut out, &self.target);
         out.push_str(": ");
-        out.push_str(&self.msg);
+        push_text_escaped(&mut out, &self.msg);
         for (k, v) in &self.fields {
             out.push(' ');
-            out.push_str(k);
+            push_text_escaped(&mut out, k);
             out.push('=');
             v.push_text(&mut out);
         }
@@ -441,15 +441,45 @@ const MAX_VALUE_BYTES: usize = 4096;
 const MAX_CONTEXT_FIELDS: usize = 32;
 const RECENT_CAPACITY: usize = 512;
 const REDACTED: &str = "[redacted]";
-const SECRET_SUFFIXES: [&str; 8] = [
+/// Key segments (after [`normalize_key`]) that name a secret. Plurals are
+/// deliberately absent: `input_tokens` counts LLM tokens, it holds none.
+const SECRET_WORDS: [&str; 14] = [
     "password",
     "passwd",
+    "passphrase",
     "secret",
     "token",
     "authorization",
     "cookie",
-    "api_key",
+    "jwt",
+    "session",
+    "credential",
+    "credentials",
     "apikey",
+    "privatekey",
+    "sessionid",
+];
+/// Adjacent segment pairs that name a secret: `api_key`, `x_api_key`,
+/// `private_key`, `access_key_id`.
+const SECRET_PAIRS: [(&str, &str); 3] = [("api", "key"), ("private", "key"), ("access", "key")];
+/// Endings of the key with separators removed, for run-together names like
+/// `accesstoken`, `xapikey` or `csrftoken`.
+const SECRET_SUFFIXES: [&str; 9] = [
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "apikey",
+    "authorization",
+    "cookie",
+    "privatekey",
+    "sessionid",
+];
+/// A last segment that describes a secret instead of holding it:
+/// `token_count`, `session_ttl`, `cookie_name`, `token_expires_at`.
+const METADATA_WORDS: [&str; 14] = [
+    "count", "len", "length", "size", "bytes", "type", "kind", "ttl", "expires", "expiry", "at",
+    "ms", "limit", "name",
 ];
 
 static CONFIG: RwLock<Option<Config>> = RwLock::new(None);
@@ -585,9 +615,61 @@ fn push_unique(out: &mut Vec<(String, Value<'static>)>, key: &str, value: &Value
     out.push((key.to_string(), value));
 }
 
+/// Is `key` the name of a secret, so its value is logged as `[redacted]`?
+///
+/// The key is normalised first — lowercased, camelCase split, and `-`, `.`
+/// and spaces turned into `_` (`X-Api-Key` → `x_api_key`, `accessToken` →
+/// `access_token`). Then:
+///
+/// - a last segment that describes rather than holds a value (`count`,
+///   `len`, `size`, `type`, `ttl`, `expires`, `at`, `name`, …) is never
+///   secret: `token_count`, `session_ttl`, `cookie_name`;
+/// - otherwise any segment `password`, `passwd`, `passphrase`, `secret`,
+///   `token`, `authorization`, `cookie`, `jwt`, `session`, `credential(s)`,
+///   `apikey`, `privatekey`, `sessionid`, or the pairs `api_key`,
+///   `private_key`, `access_key`, makes it secret: `password_hash`,
+///   `session_id`, `client_secret`, `set_cookie`;
+/// - and so does the key ending, separators removed, in one of `password`,
+///   `passwd`, `secret`, `token`, `apikey`, `authorization`, `cookie`,
+///   `privatekey`, `sessionid`: `csrftoken`, `xapikey`.
+///
+/// Plurals stay visible (`input_tokens`, `tokens_in`): they count things.
+/// When in doubt the rule redacts — a hidden value is cheaper than a leak.
 pub fn is_secret(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    SECRET_SUFFIXES.iter().any(|s| key.ends_with(s))
+    let key = normalize_key(key);
+    let segments: Vec<&str> = key.split('_').filter(|s| !s.is_empty()).collect();
+    if segments
+        .last()
+        .is_some_and(|last| METADATA_WORDS.contains(last))
+    {
+        return false;
+    }
+    if segments.iter().any(|s| SECRET_WORDS.contains(s))
+        || segments
+            .windows(2)
+            .any(|w| SECRET_PAIRS.iter().any(|(a, b)| w == [*a, *b]))
+    {
+        return true;
+    }
+    let compact: String = segments.concat();
+    SECRET_SUFFIXES.iter().any(|s| compact.ends_with(s))
+}
+
+/// Lowercase, `camelCase` → `camel_case`, and `-` `.` space → `_`.
+fn normalize_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len() + 4);
+    let mut prev_lower = false;
+    for c in key.chars() {
+        if c.is_uppercase() && prev_lower {
+            out.push('_');
+        }
+        prev_lower = c.is_lowercase() || c.is_ascii_digit();
+        match c {
+            '-' | '.' | ' ' => out.push('_'),
+            c => out.extend(c.to_lowercase()),
+        }
+    }
+    out
 }
 
 fn remember(record: Record) {
@@ -726,6 +808,32 @@ fn push_display(out: &mut String, value: &dyn Display) {
     write!(out, "{value}").ok();
 }
 
+/// Characters that could forge or disguise a log line: controls (newlines,
+/// ESC for terminal sequences), the JavaScript line separators, and the
+/// bidirectional overrides that reorder what a reader sees.
+fn needs_escape(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Text-format output of a message, target or key: one line, always.
+fn push_text_escaped(out: &mut String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if needs_escape(c) => {
+                write!(out, "\\u{:04x}", u32::from(c)).ok();
+            }
+            c => out.push(c),
+        }
+    }
+}
+
 fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
@@ -735,7 +843,7 @@ fn push_json_str(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if u32::from(c) < 0x20 || c == '\u{2028}' || c == '\u{2029}' => {
+            c if needs_escape(c) => {
                 write!(out, "\\u{:04x}", u32::from(c)).ok();
             }
             c => out.push(c),
@@ -943,6 +1051,80 @@ mod tests {
             annotate("k", i);
         }
         assert_eq!(CONTEXT.with(|c| c.borrow().len()), MAX_CONTEXT_FIELDS);
+    }
+
+    #[test]
+    fn text_lines_cannot_be_forged() {
+        let r = Record {
+            ts_ms: 0,
+            level: Level::Info,
+            target: "t\x1b[2J".into(),
+            msg: "ok\n1970-01-01T00:00:00.000Z ERROR admin: forged\r\u{202e}".into(),
+            fields: vec![
+                ("k\nx".into(), Value::Str("v\u{1b}[31m".into())),
+                ("bidi".into(), Value::Str("a\u{202e}b".into())),
+            ],
+        };
+        let line = r.to_text_line();
+        assert!(!line.chars().any(needs_escape), "{line:?}");
+        assert_eq!(
+            line,
+            "1970-01-01T00:00:00.000Z INFO  t\\u001b[2J: ok\\n1970-01-01T00:00:00.000Z ERROR \
+             admin: forged\\r\\u202e k\\nx=\"v\\u001b[31m\" bidi=\"a\\u202eb\""
+        );
+    }
+
+    #[test]
+    fn secret_keys_are_recognised_after_normalising() {
+        for key in [
+            "password",
+            "Password",
+            "password_hash",
+            "new-password",
+            "passwd",
+            "passphrase",
+            "client_secret",
+            "secretKey",
+            "access_token",
+            "accessToken",
+            "csrftoken",
+            "Authorization",
+            "cookie",
+            "Set-Cookie",
+            "api_key",
+            "apiKey",
+            "X-Api-Key",
+            "xapikey",
+            "jwt",
+            "session",
+            "session_id",
+            "sessionId",
+            "sessionid",
+            "private_key",
+            "privateKey",
+            "aws.access_key_id",
+            "credentials",
+            "db_credential",
+        ] {
+            assert!(is_secret(key), "{key} should be redacted");
+        }
+        for key in [
+            "token_count",
+            "prompt_token_count",
+            "input_tokens",
+            "tokens_in",
+            "max_tokens",
+            "session_ttl",
+            "cookie_name",
+            "token_type",
+            "token_expires_at",
+            "user",
+            "monkey",
+            "keyboard",
+            "author",
+        ] {
+            assert!(!is_secret(key), "{key} should stay visible");
+        }
     }
 
     #[test]

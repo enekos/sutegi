@@ -2,7 +2,13 @@ use crate::error::TemplateError;
 
 pub(crate) enum Tok {
     Text(String),
-    Interp { expr: String, raw: bool },
+    /// `url`: an escaped interpolation that opens a URL attribute value
+    /// (`href="{{ x }}"`), where the scheme is decided — see [`UrlContext`].
+    Interp {
+        expr: String,
+        raw: bool,
+        url: bool,
+    },
     If(String),
     ElseIf(String),
     Else,
@@ -83,6 +89,98 @@ struct Lexer<'s> {
     text: String,
     text_at: usize,
     toks: Vec<Lexed>,
+    url: UrlContext,
+}
+
+/// Attributes whose value is a URL that a browser may navigate to or fetch.
+const URL_ATTRIBUTES: [&str; 9] = [
+    "href",
+    "src",
+    "action",
+    "formaction",
+    "poster",
+    "cite",
+    "background",
+    "ping",
+    "manifest",
+];
+
+/// How much literal text is kept to recognise `name="` before an
+/// interpolation.
+const TAIL_BYTES: usize = 256;
+
+/// Tracks whether the output is at the start of a URL attribute value — the
+/// position that decides the URL's scheme. An interpolation there is
+/// scheme-checked at render time, so `href="{{ url }}"` can never become
+/// `javascript:`. Literal text closes the position; interpolations keep it
+/// open (`href="{{ a }}{{ b }}"` checks both, since `a` may render empty).
+/// Block directives are followed branch by branch, so every branch that can
+/// render first in the value is checked.
+#[derive(Default)]
+struct UrlContext {
+    /// The last literal text, at most [`TAIL_BYTES`].
+    tail: String,
+    open: bool,
+    /// Per open block: (state when the block opened, any branch ended open).
+    blocks: Vec<(bool, bool)>,
+}
+
+impl UrlContext {
+    fn text(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        self.tail.push_str(s);
+        if self.tail.len() > TAIL_BYTES {
+            let mut cut = self.tail.len() - TAIL_BYTES;
+            while !self.tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.tail.drain(..cut);
+        }
+        self.open = opens_url_value(&self.tail);
+    }
+
+    fn directive(&mut self, tok: &Tok) {
+        match tok {
+            Tok::If(_) | Tok::Unless(_) | Tok::Foreach(_) | Tok::Forelse(_) => {
+                self.blocks.push((self.open, false));
+            }
+            Tok::ElseIf(_) | Tok::Else | Tok::Empty => {
+                if let Some((start, ended_open)) = self.blocks.last_mut() {
+                    *ended_open |= self.open;
+                    self.open = *start;
+                }
+            }
+            Tok::EndIf | Tok::EndUnless | Tok::EndForeach | Tok::EndForelse => {
+                if let Some((start, ended_open)) = self.blocks.pop() {
+                    // A conditional can render nothing; a loop, zero times.
+                    self.open |= ended_open || start;
+                }
+            }
+            // A section renders wherever its @yield sits, not here.
+            Tok::Section(_) | Tok::EndSection => self.open = false,
+            _ => {}
+        }
+    }
+}
+
+/// Does `tail` end with `<url attribute> = ["']`, i.e. is the next output the
+/// start of a URL attribute value?
+fn opens_url_value(tail: &str) -> bool {
+    let s = tail.trim_end();
+    let s = s.strip_suffix(['"', '\'']).map_or(s, str::trim_end);
+    let Some(s) = s.strip_suffix('=') else {
+        return false;
+    };
+    let s = s.trim_end();
+    URL_ATTRIBUTES.iter().any(|attr| {
+        s.len() > attr.len()
+            && s.is_char_boundary(s.len() - attr.len())
+            && s[s.len() - attr.len()..].eq_ignore_ascii_case(attr)
+            && s[..s.len() - attr.len()]
+                .ends_with(|c: char| c.is_ascii_whitespace() || c == '/' || c == ':')
+    })
 }
 
 pub(crate) fn lex(src: &str) -> Result<Vec<Lexed>, TemplateError> {
@@ -93,6 +191,7 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Lexed>, TemplateError> {
         text: String::new(),
         text_at: 0,
         toks: Vec::new(),
+        url: UrlContext::default(),
     };
     lx.run()?;
     Ok(lx.toks)
@@ -138,6 +237,7 @@ impl Lexer<'_> {
     }
 
     fn push_text(&mut self, s: &str) {
+        self.url.text(s);
         if self.text.is_empty() {
             self.text_at = self.i;
         }
@@ -155,6 +255,7 @@ impl Lexer<'_> {
     }
 
     fn push(&mut self, tok: Tok, at: usize) {
+        self.url.directive(&tok);
         self.flush();
         let line = self.line(at);
         self.toks.push(Lexed { tok, line });
@@ -181,7 +282,7 @@ impl Lexer<'_> {
             body = &body[1..];
             open_len += 1;
         }
-        let end = body.find(close).ok_or_else(|| {
+        let end = find_close(body, close).ok_or_else(|| {
             TemplateError::at(self.line(start), format!("unclosed {open} … {close}"))
         })?;
         let expr = &body[..end];
@@ -197,6 +298,7 @@ impl Lexer<'_> {
             Tok::Interp {
                 expr: expr.trim().to_string(),
                 raw,
+                url: !raw && self.url.open,
             },
             start,
         );
@@ -234,6 +336,23 @@ impl Lexer<'_> {
         }
         Ok(false)
     }
+}
+
+/// Offset of the delimiter that closes an interpolation, skipping quoted
+/// filter arguments: `{{ x | default("}}") }}` closes at the last `}}`. A
+/// stray unbalanced quote falls back to the first delimiter.
+fn find_close(body: &str, close: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (i, c) in body.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if body[i..].starts_with(close) => return Some(i),
+            None => {}
+        }
+    }
+    body.find(close)
 }
 
 /// Byte length up to the `)` that closes an already-opened paren, honoring
