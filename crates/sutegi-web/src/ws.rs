@@ -193,18 +193,19 @@ pub(crate) fn upgrade_response(
             .with_header("retry-after", "1")
             .with_body("server draining");
     }
-    if !runtime.has_capacity() {
-        // Refuse before the 101 so the client sees a clean HTTP error and
-        // can back off / be routed elsewhere.
+    // Reserve the slot before the 101, not at adoption: a cap met after the
+    // 101 is on the wire can only drop the socket. The slot rides in the
+    // takeover closure and is released if the 101 is never written.
+    let Ok(slot) = runtime.reserve(req, existing) else {
         return Response::new(503).with_body(&b"connection capacity reached"[..]);
-    }
+    };
 
     let accept = sutegi_ws::accept_key(key);
     let rt = Arc::clone(runtime);
     let handlers = Arc::clone(handlers);
     let req = req.clone(); // handed to on_open after adoption
     Response::upgrade(move |stream, leftover| {
-        let _ = rt.adopt_with_policy(stream, leftover, handlers, req, existing);
+        rt.adopt_reserved(slot, stream, leftover, handlers, req);
     })
     .with_header("upgrade", "websocket")
     .with_header("connection", "Upgrade")
@@ -420,5 +421,31 @@ mod tests {
             ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
         ]);
         assert_eq!(upgrade_response(&wrong_version, &rt, &handlers).status, 426);
+    }
+    #[test]
+    fn the_connection_slot_is_reserved_before_the_101() {
+        let rt = WsRuntime::start(WsConfig {
+            shards: 1,
+            raise_nofile: false,
+            max_connections: 1,
+            ..WsConfig::default()
+        })
+        .unwrap();
+        let handlers = Arc::new(Handlers::default());
+        let first = upgrade_response(&with_extra(&[]), &rt, &handlers);
+        assert_eq!(first.status, 101);
+        // The first 101 holds the only slot even before its socket is adopted,
+        // so a second client is refused with a clean HTTP error, not a 101
+        // followed by a dropped socket.
+        let second = upgrade_response(&with_extra(&[]), &rt, &handlers);
+        assert_eq!(second.status, 503);
+        assert_eq!(rt.connections(), 1);
+        // A 101 that is never written (dropped response) gives the slot back.
+        drop(first);
+        assert_eq!(rt.connections(), 0);
+        assert_eq!(
+            upgrade_response(&with_extra(&[]), &rt, &handlers).status,
+            101
+        );
     }
 }

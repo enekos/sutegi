@@ -105,35 +105,28 @@ macro_rules! schemas {
 pub mod binding {
     use sutegi_orm::row::FromRow;
     use sutegi_orm::{Backend, Model, Value};
-    use sutegi_web::{Params, Response, json};
+    use sutegi_web::{Error, IntoResponse, Params, Response};
 
     /// Look up `params[key]` as the primary key of model `T`. Returns the
     /// hydrated model, or `Err(Response)` (404 if missing, 500 on db error)
-    /// ready to return from the handler.
+    /// ready to return from the handler. A database error is logged, never
+    /// sent: the 500 body is the generic one [`Error`] renders.
     pub fn model<T: Model + FromRow, B: Backend>(
         db: &B,
         params: &Params,
         key: &str,
     ) -> Result<T, Response> {
-        let raw = params
-            .get(key)
-            .ok_or_else(|| json(404, &not_found_json()))?;
+        let not_found = || Error::not_found("not found").into_response();
+        let raw = params.get(key).ok_or_else(not_found)?;
         let id = match raw.parse::<i64>() {
             Ok(n) => Value::Int(n),
             Err(_) => Value::Text(raw.clone()),
         };
         match T::find_typed(db, id) {
             Ok(Some(m)) => Ok(m),
-            Ok(None) => Err(json(404, &not_found_json())),
-            Err(e) => Err(json(
-                500,
-                &sutegi_json::Json::obj(vec![("error", sutegi_json::Json::str(e))]),
-            )),
+            Ok(None) => Err(not_found()),
+            Err(e) => Err(Error::internal(e).into_response()),
         }
-    }
-
-    fn not_found_json() -> sutegi_json::Json {
-        sutegi_json::Json::obj(vec![("error", sutegi_json::Json::str("not found"))])
     }
 }
 
@@ -464,7 +457,9 @@ pub mod prelude {
         no_content, not_found, query_params, rate_limit, redirect, schema, secure_headers, sse,
         status, stream, text,
     };
-    pub use sutegi_web::{Lifecycle, Phase, RequestBody, UploadLimits, download};
+    pub use sutegi_web::{
+        Disposition, Lifecycle, Phase, RequestBody, UploadLimits, download, download_with,
+    };
 
     #[cfg(feature = "events")]
     pub use sutegi_events::{
@@ -486,7 +481,9 @@ pub mod prelude {
     #[cfg(feature = "repl")]
     pub use sutegi_repl::Repl;
     #[cfg(feature = "validate")]
-    pub use sutegi_validate::{Rule, Ruleset, Validate, ValidationErrors, validate_schema};
+    pub use sutegi_validate::{
+        Rule, Ruleset, SchemaError, Validate, ValidationErrors, check_schema, validate_schema,
+    };
 
     #[cfg(feature = "derive")]
     pub use sutegi_macros::{Model, Validate};

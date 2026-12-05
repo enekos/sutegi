@@ -12,5 +12,8 @@ description = "Ports and adapters for Sutegi applications, including use cases, 
 sutegi-json = { path = "../sutegi-json", version = "0.16.0" }
 sutegi-web = { path = "../sutegi-web", version = "0.16.0" }
 
+[dev-dependencies]
+sutegi-log = { path = "../sutegi-log", version = "0.16.0" }
+
 [lints]
 workspace = true

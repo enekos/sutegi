@@ -24,7 +24,7 @@ mod files;
 #[cfg(feature = "otel")]
 mod otel;
 pub use access::{AccessLog, REQUEST_ID_HEADER};
-pub use download::download;
+pub use download::{Disposition, download, download_with};
 mod rate_limit;
 pub use rate_limit::{RateLimit, rate_limit};
 mod respond;
@@ -490,6 +490,34 @@ impl Metrics {
     }
 }
 
+/// Counts one request in flight for as long as it lives — so an unwinding
+/// after-hook or access logger cannot leave the gauge permanently raised.
+struct InFlight<'a>(&'a AtomicI64);
+
+impl<'a> InFlight<'a> {
+    fn enter(metrics: &'a Metrics) -> InFlight<'a> {
+        metrics.in_flight.fetch_add(1, Ordering::Relaxed);
+        InFlight(&metrics.in_flight)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The response for a handler that panicked: a 500 rendered through
+/// [`Error`], so the panic message is logged but never sent to the client.
+fn panic_response(payload: &(dyn Any + Send)) -> Response {
+    let detail = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload");
+    Error::internal(format!("handler panicked: {detail}")).into_response()
+}
+
 impl App {
     pub fn new(name: &str) -> App {
         App {
@@ -757,10 +785,17 @@ impl App {
     /// the shared state via [`ToolCtx`] and the validated JSON `args`. Mounted
     /// automatically at `POST /__tools/:name` and listed in the `/__tools`
     /// manifest + `/__introspect`.
+    ///
+    /// # Panics
+    /// With the `validate` feature, when `parameters` uses a JSON Schema
+    /// keyword the validator cannot enforce (see
+    /// `sutegi_validate::check_schema`) — refused at startup rather than
+    /// silently skipped on every call.
     pub fn tool<F>(mut self, name: &str, description: &str, parameters: Json, call: F) -> App
     where
         F: Fn(&ToolCtx, Json) -> Result<Json, Error> + Send + Sync + 'static,
     {
+        assert_enforceable_schema(name, &parameters);
         self.tool_defs.push(ToolDef {
             name: name.to_string(),
             description: description.to_string(),
@@ -774,10 +809,14 @@ impl App {
     /// answered as Server-Sent Events. The closure emits tokens through the
     /// [`SseSink`]; it owns its [`ToolCtx`], so it may keep streaming after the
     /// response has begun.
+    ///
+    /// # Panics
+    /// As [`App::tool`], on a schema the validator cannot enforce.
     pub fn stream_tool<F>(mut self, name: &str, description: &str, parameters: Json, run: F) -> App
     where
         F: Fn(&ToolCtx, Json, &mut SseSink) -> std::io::Result<()> + Send + Sync + 'static,
     {
+        assert_enforceable_schema(name, &parameters);
         self.tool_defs.push(ToolDef {
             name: name.to_string(),
             description: description.to_string(),
@@ -827,15 +866,17 @@ impl App {
 
     /// Serve a directory of static files under `prefix` (a trailing `*path`
     /// rest route). `prefix = "/"` makes `dir` the site root; a directory
-    /// (or the bare prefix) serves its `index.html`. Traversal, dotfiles
-    /// and backslashes are 404s. Routes match in registration order, so
+    /// (or the bare prefix) serves its `index.html`. Traversal, dotfiles,
+    /// backslashes and symlinks resolving outside `dir` are 404s. Files are
+    /// streamed (GET/HEAD, single byte ranges) with `nosniff`, never read
+    /// whole into memory. Routes match in registration order, so
     /// register API routes first and `static_dir` last.
     pub fn static_dir(self, prefix: &str, dir: impl Into<std::path::PathBuf>) -> App {
         let root: std::path::PathBuf = dir.into();
         let pattern = format!("{}/*path", prefix.trim_end_matches('/'));
         let doc = format!("Static files from {}.", root.display());
         self.get(&pattern, &doc, move |c: &Ctx| {
-            files::serve(&root, c.param("path").unwrap_or(""))
+            files::serve(c.req, &root, c.param("path").unwrap_or(""))
         })
     }
 
@@ -1079,13 +1120,16 @@ impl App {
 
         let streaming_routes = Arc::clone(&routes);
         let service = move |req: Request, mut body: Option<&mut RequestBody<'_>>| -> Response {
-            metrics.in_flight.fetch_add(1, Ordering::Relaxed);
+            let _in_flight = InFlight::enter(&metrics);
             #[cfg(feature = "otel")]
             let server_span = otel::server_span(&req, trust_traceparent);
             let flight = access_log.as_ref().as_ref().map(|log| log.begin(&req));
 
-            // Inner closure so we can post-process (record metrics) on every path.
-            let resp = (|| {
+            // Inner closure so we can post-process (record metrics) on every
+            // path — a panicking handler included: it becomes a logged,
+            // redacted 500 that still passes through the after-middleware
+            // (secure headers, CORS), the access log and the metrics below.
+            let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // Routed segments, computed once. The router trims leading and
                 // trailing slashes before splitting, so `//__tools/x` and
                 // `/__tools/x/` reach exactly the same route as `/__tools/x` —
@@ -1220,7 +1264,8 @@ impl App {
                     return text(405, "405 Method Not Allowed").with_header("allow", &allow);
                 }
                 not_found()
-            })();
+            }))
+            .unwrap_or_else(|payload| panic_response(payload.as_ref()));
 
             let resp = match body {
                 Some(body) if body.failure().is_some() => Response::new(body.failure().unwrap()),
@@ -1241,7 +1286,6 @@ impl App {
             drop(server_span);
 
             metrics.record(resp.status);
-            metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
             resp
         };
 
@@ -1445,6 +1489,22 @@ fn manifest_entry(name: &str, description: &str, parameters: Json, streaming: bo
         ("input_schema", parameters),
         ("streaming", Json::Bool(streaming)),
     ])
+}
+
+/// A tool schema with a keyword the validator would skip is a constraint the
+/// author believes holds and does not: refuse it at registration.
+#[cfg_attr(
+    not(feature = "validate"),
+    expect(
+        unused_variables,
+        reason = "schemas are only checked when the validator is compiled in"
+    )
+)]
+fn assert_enforceable_schema(name: &str, schema: &Json) {
+    #[cfg(feature = "validate")]
+    if let Err(e) = sutegi_validate::check_schema(schema) {
+        panic!("tool `{name}`: {e}");
+    }
 }
 
 /// Validate `args` against a tool's declared schema (when the `validate` feature
@@ -2131,6 +2191,9 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 /// Helper for form_to_json to infer scalar types from form strings.
+///
+/// Only a value that is already a canonical JSON number becomes a number:
+/// `NaN`, `inf` and `007` stay strings, and a 19-digit id stays exact.
 fn infer_json_type(s: &str) -> Json {
     if s == "true" {
         Json::Bool(true)
@@ -3079,5 +3142,86 @@ mod tests {
         assert_eq!(*ctx.state::<u32>(), 7);
         assert_eq!(ctx.try_state::<String>(), None);
         assert_eq!(ctx.query().get("a").map(String::as_str), Some("1"));
+    }
+    #[test]
+    fn form_values_only_become_finite_canonical_numbers() {
+        let form = form_to_json(
+            "nan=NaN&inf=inf&huge=1e999&zip=007&plus=%2B1&dot=.5&big=12345678901234567890\
+             &neg=-0.5&int=12&exp=1e3&zero=0&negzero=-0&yes=true",
+        );
+        for key in ["nan", "inf", "zip", "plus", "dot"] {
+            assert!(
+                matches!(form.get(key), Some(Json::Str(_))),
+                "{key} must stay a string: {:?}",
+                form.get(key)
+            );
+        }
+        for (key, n) in [
+            ("neg", -0.5),
+            ("int", 12.0),
+            ("exp", 1000.0),
+            ("zero", 0.0),
+            ("negzero", 0.0),
+        ] {
+            assert_eq!(form.get(key).and_then(Json::as_f64), Some(n), "{key}");
+        }
+        assert_eq!(form["big"].as_u64(), Some(12_345_678_901_234_567_890));
+        assert_eq!(form.get("yes"), Some(&Json::Bool(true)));
+    }
+
+    #[test]
+    fn a_panicking_handler_still_runs_the_response_pipeline() {
+        let app = App::new("t")
+            .get("/panic", "boom", |_c| -> Response { panic!("handler bug") })
+            .after(|_r, resp| resp.with_header("x-after", "1"))
+            .access_log(AccessLog::new())
+            .ops_public();
+        let svc = app.service();
+        let (resp, records) = sutegi_log::capture(|| {
+            svc(Request {
+                path: "/panic".into(),
+                ..req(Method::Get, b"")
+            })
+        });
+        assert_eq!(resp.status, 500);
+        assert_eq!(header_of(&resp, "x-after").as_deref(), Some("1"));
+        assert!(
+            records
+                .iter()
+                .any(|r| r.msg == "request"
+                    && r.field("status") == Some(&sutegi_log::Value::Uint(500))),
+            "the access log records the 500"
+        );
+        let metrics = svc(Request {
+            path: "/__metrics".into(),
+            ..req(Method::Get, b"")
+        });
+        let Body::Full(bytes) = metrics.body else {
+            panic!("metrics body")
+        };
+        let text = String::from_utf8(bytes).unwrap();
+        // Only the /__metrics request itself is in flight.
+        assert!(text.contains("sutegi_requests_in_flight 1\n"), "{text}");
+        assert!(text.contains("class=\"5xx\"} 1\n"), "{text}");
+    }
+
+    #[cfg(feature = "validate")]
+    #[test]
+    #[should_panic(expected = "pattern")]
+    fn tool_schema_with_an_unenforced_keyword_is_refused_at_registration() {
+        let schema = Json::obj(vec![
+            ("type", Json::str("object")),
+            (
+                "properties",
+                Json::obj(vec![(
+                    "sku",
+                    Json::obj(vec![
+                        ("type", Json::str("string")),
+                        ("pattern", Json::str("^[A-Z]{3}$")),
+                    ]),
+                )]),
+            ),
+        ]);
+        let _ = App::new("t").tool("t", "a tool", schema, |_c, a| Ok(a));
     }
 }

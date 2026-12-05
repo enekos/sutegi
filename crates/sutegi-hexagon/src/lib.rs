@@ -31,7 +31,7 @@
 //!   `Response`, so inbound HTTP adapters are one line.
 
 use sutegi_json::Json;
-use sutegi_web::{Response, json};
+use sutegi_web::{IntoResponse, Response, json};
 
 /// A transport-agnostic application/domain error. Lives in the inner layers;
 /// adapters map it to their transport (the HTTP mapping is provided here as the
@@ -44,9 +44,12 @@ pub enum AppError {
     Invalid(String),
     /// The action conflicts with current state (HTTP 409).
     Conflict(String),
-    /// The caller is not allowed (HTTP 401).
+    /// The caller is not authenticated (HTTP 401).
     Unauthorized(String),
-    /// An unexpected failure (HTTP 500).
+    /// The caller is authenticated but not allowed to do this (HTTP 403).
+    Forbidden(String),
+    /// An unexpected failure (HTTP 500). The message is for the operator
+    /// log only: [`AppError::to_response`] never sends it to the client.
     Internal(String),
 }
 
@@ -63,6 +66,9 @@ impl AppError {
     pub fn unauthorized(msg: impl Into<String>) -> AppError {
         AppError::Unauthorized(msg.into())
     }
+    pub fn forbidden(msg: impl Into<String>) -> AppError {
+        AppError::Forbidden(msg.into())
+    }
     pub fn internal(msg: impl Into<String>) -> AppError {
         AppError::Internal(msg.into())
     }
@@ -73,6 +79,7 @@ impl AppError {
             AppError::Invalid(_) => 422,
             AppError::Conflict(_) => 409,
             AppError::Unauthorized(_) => 401,
+            AppError::Forbidden(_) => 403,
             AppError::Internal(_) => 500,
         }
     }
@@ -84,6 +91,7 @@ impl AppError {
             AppError::Invalid(_) => "invalid",
             AppError::Conflict(_) => "conflict",
             AppError::Unauthorized(_) => "unauthorized",
+            AppError::Forbidden(_) => "forbidden",
             AppError::Internal(_) => "internal",
         }
     }
@@ -94,12 +102,20 @@ impl AppError {
             | AppError::Invalid(m)
             | AppError::Conflict(m)
             | AppError::Unauthorized(m)
+            | AppError::Forbidden(m)
             | AppError::Internal(m) => m,
         }
     }
 
     /// The canonical HTTP response for this error: `{ "error", "kind" }`.
+    ///
+    /// A 5xx goes through [`sutegi_web::Error`] instead, the one redacting
+    /// path: the message (often a database or I/O error string) is logged
+    /// and the client gets `{ "error": "internal error" }`.
     pub fn to_response(&self) -> Response {
+        if self.status() >= 500 {
+            return sutegi_web::Error::new(self.status(), self.message()).into_response();
+        }
         json(
             self.status(),
             &Json::obj(vec![
@@ -117,6 +133,12 @@ impl std::fmt::Display for AppError {
 }
 
 impl std::error::Error for AppError {}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        self.to_response()
+    }
+}
 
 /// The result type used throughout the application and domain layers.
 pub type AppResult<T> = Result<T, AppError>;
@@ -326,6 +348,7 @@ mod tests {
             (AppError::invalid("b"), 422, "invalid"),
             (AppError::conflict("c"), 409, "conflict"),
             (AppError::unauthorized("d"), 401, "unauthorized"),
+            (AppError::forbidden("f"), 403, "forbidden"),
             (AppError::internal("e"), 500, "internal"),
         ];
         for (err, status, kind) in cases {
@@ -396,5 +419,30 @@ mod tests {
         bus.dispatch(&A); // matches
         bus.dispatch(&B); // no handler registered → ignored
         assert_eq!(hits.load(Ordering::Relaxed), 1);
+    }
+    fn body(resp: Response) -> String {
+        match resp.body {
+            sutegi_web::Body::Full(bytes) => String::from_utf8(bytes).unwrap(),
+            _ => panic!("expected a full body"),
+        }
+    }
+
+    #[test]
+    fn internal_errors_are_logged_not_sent() {
+        let detail = "no such table: users (SELECT * FROM users WHERE id = ?)";
+        let (resp, records) =
+            sutegi_log::capture(|| respond::<Json>(Err(AppError::internal(detail))));
+        assert_eq!(resp.status, 500);
+        let text = body(resp);
+        assert!(!text.contains("users"), "{text}");
+        assert!(text.contains("internal error"), "{text}");
+        assert!(
+            records
+                .iter()
+                .any(|r| r.field("error").and_then(|v| v.as_str()) == Some(detail)),
+            "the detail reaches the operator log"
+        );
+        // Client errors keep their message: it is meant for the caller.
+        assert!(body(AppError::conflict("email taken").to_response()).contains("email taken"));
     }
 }

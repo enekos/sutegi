@@ -493,6 +493,23 @@ impl Admission {
     }
 }
 
+/// One reserved connection slot (see [`WsRuntime::reserve`]). Released on
+/// drop unless handed to [`WsRuntime::adopt_reserved`], so a handshake that
+/// never completes cannot leak capacity.
+pub struct Slot {
+    admission: Arc<Admission>,
+    ip: Option<String>,
+    held: bool,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if self.held {
+            self.admission.release(self.ip.as_deref());
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Runtime
 // ---------------------------------------------------------------------------
@@ -577,10 +594,12 @@ impl WsRuntime {
     /// parser had already buffered past the upgrade request; `req` is the
     /// upgrade request itself, passed to `on_open`.
     ///
-    /// Reserves the connection slot atomically here — before returning to the
-    /// HTTP worker that wrote the 101 — so the global and per-IP caps are hard
-    /// bounds, not counts a burst can race past. Returns `Err` (and adopts
-    /// nothing) when a cap is met.
+    /// Reserves the connection slot atomically here, so the global and
+    /// per-IP caps are hard bounds. Returns `Err` (and adopts nothing) when a
+    /// cap is met. An HTTP layer that writes the `101` should instead
+    /// [`reserve`](Self::reserve) before writing it and
+    /// [`adopt_reserved`](Self::adopt_reserved) after, so a refused client
+    /// gets a clean `503` rather than a `101` and a dropped socket.
     pub fn adopt(
         &self,
         stream: TcpStream,
@@ -600,6 +619,18 @@ impl WsRuntime {
         req: Request,
         existing: bool,
     ) -> io::Result<()> {
+        let slot = self.reserve(&req, existing)?;
+        self.adopt_reserved(slot, stream, leftover, handlers, req);
+        Ok(())
+    }
+
+    /// Reserve a connection slot for `req`'s peer ahead of the handshake.
+    /// The slot is held until it is adopted or dropped (dropping releases it).
+    ///
+    /// # Errors
+    /// The runtime is stopped (or draining and `existing` is false), or the
+    /// global or per-IP connection cap is met.
+    pub fn reserve(&self, req: &Request, existing: bool) -> io::Result<Slot> {
         match self.lifecycle.phase() {
             Phase::Stopped => return Err(io::Error::other("runtime stopped")),
             Phase::Draining if !existing => return Err(io::Error::other("runtime draining")),
@@ -609,6 +640,25 @@ impl WsRuntime {
         if !self.admission.reserve(ip.as_deref()) {
             return Err(io::Error::other("connection cap reached"));
         }
+        Ok(Slot {
+            admission: Arc::clone(&self.admission),
+            ip,
+            held: true,
+        })
+    }
+
+    /// Adopt an upgraded socket into the slot [`reserve`](Self::reserve)
+    /// handed out; the shard releases the slot when the connection ends.
+    pub fn adopt_reserved(
+        &self,
+        mut slot: Slot,
+        stream: TcpStream,
+        leftover: Vec<u8>,
+        handlers: Arc<Handlers>,
+        req: Request,
+    ) {
+        slot.held = false;
+        let ip = slot.ip.take();
         let i = self.next_shard.fetch_add(1, Ordering::Relaxed) % self.shards.len();
         self.shards[i].control(Cmd::Adopt(Box::new(AdoptData {
             stream,
@@ -617,7 +667,6 @@ impl WsRuntime {
             req,
             ip,
         })));
-        Ok(())
     }
 
     /// Pending commands/bytes and rejected sends, summed across shards.
