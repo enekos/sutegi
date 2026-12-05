@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Models](models.md) · [Documentation index](../README.md) · [The agent surface →](agents.md)
-
 # Relations
 
 A relation field is declared with an attribute, is not a column, and gets its own generated batch loader. `User::with_posts(&db, users)` runs one `WHERE author_id IN (…)` query for the whole batch and attaches the typed children — the classic two-query strategy, so N+1 never arises.
@@ -65,7 +61,3 @@ sequenceDiagram
 ```
 
 *with\_posts loads every child in one IN (…) query and groups the rows in Rust: two queries, not N+1.*
-
----
-
-[← Models](models.md) · [Documentation index](../README.md) · [The agent surface →](agents.md)

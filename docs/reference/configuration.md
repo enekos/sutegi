@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Your first app](first-app.md) · [Documentation index](../README.md) · [Feature flags →](features.md)
-
 # Configuration
 
 `sutegi::config::Config` is a std-only 12-factor config layer: it loads a `.env` file if present, overlays the process environment (which wins), and gives you typed accessors with defaults. `require_all` fails fast and lists every missing key at once; `prefixed` scopes a group of variables.
@@ -38,7 +34,3 @@ MAIL_DRIVER=log|memory|smtp|sendmail
 MAIL_FROM=noreply@example.com
 MAIL_HOST=… MAIL_PORT=… MAIL_USERNAME=… MAIL_PASSWORD=…
 ```
-
----
-
-[← Your first app](first-app.md) · [Documentation index](../README.md) · [Feature flags →](features.md)

@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← The workspace map](crates.md) · [Documentation index](../README.md) · [Listeners →](listeners.md)
-
 # Hexagonal architecture
 
 As an app grows, the `hexagon` toolkit keeps it honest. Your domain stays pure; the application layer depends on *port* traits (an outbound `TodoRepository`, say); and adapters — an HTTP route, an AI tool, a repo over either `Backend` — plug in at the edges. `UseCase` is the inbound-port trait, `AppError`/`AppResult` are transport-agnostic with a canonical HTTP mapping, and `respond`/`respond_created` are the glue that turns an `AppResult` into a `Response`.
@@ -48,7 +44,3 @@ One use case can back both a route and a tool, over whichever store the composit
 
 > [!TIP]
 > **Deep dive:** [the long-form guide](../HEXAGONAL.md), with every option and edge case.
-
----
-
-[← The workspace map](crates.md) · [Documentation index](../README.md) · [Listeners →](listeners.md)

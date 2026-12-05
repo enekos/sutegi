@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Actors & supervision](actors.md) · [Documentation index](../README.md) · [Authentication →](auth.md)
-
 # File storage
 
 The `storage` feature abstracts object storage behind one `Storage` trait (`put`/`get`/`stat`/`delete`/`list`/ `get_reader`, with traversal-validated keys). `FsStorage` writes to a local directory (atomic temp-and-rename, real streaming reads); `DbStorage` (`storage-db`) stores blobs in SQLite or Postgres — multi-pod files with no new infrastructure, honest ceiling a few MB per object; and `S3Storage` puts the same trait on a real bucket: AWS S3, Cloudflare R2, MinIO, Garage, Ceph RGW.
@@ -59,7 +55,3 @@ flowchart TD
 Every request is signed with the **real payload hash** (`x-amz-content-sha256`, never `UNSIGNED-PAYLOAD`), so a body altered in flight is refused by the store — integrity that holds even over `PlainHttp`. Uploads also carry a signed `x-amz-checksum-sha256` the store verifies and keeps; downloads ask for it back and check it, falling back to the `ETag` only when it is provably an MD5 (no SSE-KMS or SSE-C), so encrypted buckets work (`verify_integrity(false)` opts out). `list` follows continuation tokens and is bounded by `max_list_keys` (default 100,000), so a ten-million-object bucket **errors instead of silently truncating**. Signing is verified against AWS’s published known-answer vectors, for presigned URLs and signed headers alike.
 
 `S3Store` deliberately does not implement `Storage`: minting a URL is a different contract than moving bytes. `S3Store::storage(transport)` is the crossing point, and on its own `S3Store` is a pure-std SigV4 presigner — which is the agent-native trick: mint a time-limited URL and let the client or agent move the bytes straight to the object store, never through your server.
-
----
-
-[← Actors & supervision](actors.md) · [Documentation index](../README.md) · [Authentication →](auth.md)

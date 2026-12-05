@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Testing](testing.md) · [Documentation index](../README.md) · [Operational endpoints →](ops.md)
-
 # Tuning & limits
 
 Every knob is a builder method with a documented default; nothing here is required to run. The HTTP defaults are conservative on purpose — raise `max_body` before you accept large uploads, and remember that in a thread-per-connection server the keep-alive settings are a capacity decision, not a cosmetic one.
@@ -53,7 +49,3 @@ App::new("api")
 | `actor mailbox` | 1024 | Queued messages before `tell` fails with `Full`. |
 
 Pool sizes are constructor arguments rather than builder methods: `Db::open_pool(path, n)` and `Pg::from_env(n)`. Size the Postgres pool with the advisory-lock note in mind — a held lock uses its own dedicated connection, outside the pool.
-
----
-
-[← Testing](testing.md) · [Documentation index](../README.md) · [Operational endpoints →](ops.md)

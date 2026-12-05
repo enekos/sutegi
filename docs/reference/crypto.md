@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Authentication](auth.md) · [Documentation index](../README.md) · [Security posture →](security.md)
-
 # Crypto primitives
 
 `sutegi::crypto` is always compiled — it is what the sessions, auth, SigV4 signing, SCRAM handshake and WebSocket handshake are built from — and it is directly usable.
@@ -38,7 +34,3 @@ The choices are deliberate: ChaCha20-Poly1305 over AES because add-rotate-xor is
 > **Read the posture page first**
 >
 > This is hand-rolled cryptography, known-answer tested and fuzzed but [not independently audited](honesty.md). Use it inside a trusted boundary; do not make it the only thing between hostile traffic and your secrets.
-
----
-
-[← Authentication](auth.md) · [Documentation index](../README.md) · [Security posture →](security.md)

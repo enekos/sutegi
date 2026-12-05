@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← The REPL](repl.md) · [Documentation index](../README.md) · [Event sourcing →](events.md)
-
 # Collections
 
 `collect(..)` wraps any iterable in a `Collection<T>` — a fluent, chainable API for the everyday shaping that raw `Iterator` makes verbose. It is part of the facade, no feature needed.
@@ -26,7 +22,3 @@ let total: i64 = collect(vec![1, 2, 3, 4]).filter(|n| n % 2 == 0).map(|n| n * 10
 ```
 
 It is a thin layer over `Vec<T>`: it `Deref`s to `[T]` and round-trips through `Vec` and iterators, so it adds no allocation over doing the work by hand — and you can drop back to plain iterator code at any point in a chain.
-
----
-
-[← The REPL](repl.md) · [Documentation index](../README.md) · [Event sourcing →](events.md)

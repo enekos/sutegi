@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Mail](mail.md) · [Documentation index](../README.md) · [Actors & supervision →](actors.md)
-
 # Queues
 
 Some work should not block the response. The durable queue (`queue`) runs over the `Backend` seam, so one jobs table and one set of SQL work on bundled SQLite (a single box) and on Postgres (many pods). Jobs survive a crash: the claim stamps a lease instead of deleting the row, so a dead worker’s job becomes visible again after the visibility timeout — at-least-once. Retries, delays, priorities and dedupe keys are columns, so a restart forgets nothing.
@@ -79,7 +75,3 @@ Claims are exclusive on both backends: `FOR UPDATE SKIP LOCKED` wherever `capabi
 - `JobCtx` gives a handler what it needs to behave well: `is_last_attempt()` to tell a retryable blip from a terminal failure *before* writing a user-visible error, `heartbeat()` to outlive the visibility timeout, and `should_stop()` for loops.
 
 Timestamps are epoch milliseconds supplied by the caller rather than SQL `now()` — which is what lets one statement work in both dialects, and makes schedules testable without sleeping. Tuning: `visibility_timeout`, `poll_interval`, `retry_backoff`.
-
----
-
-[← Mail](mail.md) · [Documentation index](../README.md) · [Actors & supervision →](actors.md)

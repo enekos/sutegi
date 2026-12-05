@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[Documentation index](../README.md) · [Philosophy & the bet →](philosophy.md)
-
 # Introduction
 
 **sutegi** — Basque for *forge* — is a batteries-included web framework for Rust with a single unusual constraint: it has **zero third-party runtime dependencies**. No tokio, no serde, no hyper, not even a Postgres driver crate. The HTTP/1.1 parser, the JSON codec, the router, the ORM, the Postgres wire protocol, the WebSocket reactor, the crypto primitives and the agent tool layer are all original code, built on the standard library.
@@ -25,7 +21,3 @@ They are written to be read in order the first time and grepped after. The path 
 > **Start here**
 >
 > New to sutegi? Read [Philosophy](philosophy.md) and [Is it production-ready?](honesty.md), then jump to [Your first app](first-app.md). The whole “basics + database” arc is one continuous Todo example you can build as you go.
-
----
-
-[Documentation index](../README.md) · [Philosophy & the bet →](philosophy.md)

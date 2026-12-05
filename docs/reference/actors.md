@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Queues](queues.md) · [Documentation index](../README.md) · [File storage →](storage.md)
-
 # Actors & supervision
 
 The `actors` feature is the OTP half of the stack: isolated processes with typed mailboxes, and supervision trees that restart them when they crash. An `Actor` owns its state outright on its own thread — no locks, no `Sync` bound on the state — and other threads communicate by message through an `ActorRef`.
@@ -72,7 +68,3 @@ flowchart TD
 
 > [!TIP]
 > **Deep dive:** [the long-form guide](../ACTORS.md), with every option and edge case.
-
----
-
-[← Queues](queues.md) · [Documentation index](../README.md) · [File storage →](storage.md)

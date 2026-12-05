@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← The agent surface](agents.md) · [Documentation index](../README.md) · [Streaming & SSE →](streaming.md)
-
 # Defining tools
 
 Tools are first-class on the `App`. `.tool(name, description, schema, closure)` registers a unary tool; the closure receives the already schema-validated arguments and an owned context that shares app state (`c.db::<Db>()`, `c.state::<T>()`). Build the argument schema with the `schema::` helpers (`object`, `string`, `integer`, `boolean`, `array`). `.stream_tool(…)` is the same, but the closure also gets an `SseSink` to stream results as Server-Sent Events, and the manifest marks it `"streaming": true` so an agent knows to hit the SSE endpoint.
@@ -53,7 +49,3 @@ flowchart TD
 *Each check a unary tool call passes, and the status it returns when it fails (the 422 schema check needs the validate feature).*
 
 A tool and an HTTP route can — and usually should — be two adapters over one [use case](hexagonal.md). Write the logic once; expose it to both audiences.
-
----
-
-[← The agent surface](agents.md) · [Documentation index](../README.md) · [Streaming & SSE →](streaming.md)

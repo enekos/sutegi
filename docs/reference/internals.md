@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Deployment](deploying.md) · [Documentation index](../README.md) · [The workspace map →](crates.md)
-
 # Inside the server
 
 There is no executor and no hidden machinery: a fixed thread pool accepts connections and each worker handles one connection with blocking I/O. That is the whole model, and it is why streaming is trivial, backpressure is free, and a stack trace points at your handler rather than at a runtime.
@@ -62,7 +58,3 @@ The consequences are worth internalising, because they are what you tune:
 - **The release profile is tuned for size**: `opt-level = "z"`, LTO, one codegen unit, stripped symbols. That is where ~480 KB comes from; the unwind tables that panic isolation needs are about 10% of it.
 
 Ordering is fixed and worth knowing when you place a guard: ops guard → global middleware → `/__metrics` and `/__introspect` → route match → group middleware → handler → after-middleware. The two probes are matched before everything, so an orchestrator never needs a credential. Metrics are recorded on every path, including short-circuits.
-
----
-
-[← Deployment](deploying.md) · [Documentation index](../README.md) · [The workspace map →](crates.md)

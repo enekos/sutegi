@@ -2,7 +2,7 @@
 
 Sutegi supplies bounded signalling, optional callback dispatch, lifecycle
 coordination, and recording I/O. Browsers own WebRTC negotiation and media;
-TURN is an external deployment service. The [call example](../examples/call/README.md)
+TURN is an external deployment service. The [call example](https://github.com/enekos/sutegi/blob/master/examples/call/README.md)
 composes those pieces into an authenticated, two-browser call.
 
 | Layer | API | Application responsibility |
@@ -21,4 +21,4 @@ shared routing and membership are required before scaling replicas.
 
 See [Realtime](REALTIME.md) for queue/dispatch/lifecycle details,
 [Streaming uploads](UPLOADS.md) for body/storage/range contracts, and the
-[example verification script](../examples/call/verify.mjs) for browser checks.
+[example verification script](https://github.com/enekos/sutegi/blob/master/examples/call/verify.mjs) for browser checks.

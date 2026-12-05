@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Full-text & hybrid search](search.md) · [Documentation index](../README.md) · [Reactive queries →](reactive.md)
-
 # Embeddings & vectors
 
 Embeddings are a first-class column type, not a blob you decode by hand. A `#[model(vector(dim = N))]` field becomes `vector(N)` on Postgres (pgvector) and `TEXT` on SQLite, and travels in pgvector’s canonical `[1,2,3]` text form so the same value round-trips identically on either backend.
@@ -54,7 +50,3 @@ flowchart LR
 > **Dimension changes are invisible to drift**
 >
 > A `vector(dim)` column reflects back dimensionless from Postgres introspection (the dimension lives in a catalog the reflection does not read), so changing it is not detected by `migrate:drift`. Declare that change in a migration explicitly.
-
----
-
-[← Full-text & hybrid search](search.md) · [Documentation index](../README.md) · [Reactive queries →](reactive.md)

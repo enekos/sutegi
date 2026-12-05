@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Embeddings & vectors](vectors.md) · [Documentation index](../README.md) · [The key/value store →](kv.md)
-
 # Reactive queries
 
 `watch(query)` gives you the current rows plus **pushed diffs** whenever the watched result actually moves. It is the primitive that unifies LISTEN/NOTIFY, the event-store wakeups and cross-pod pubsub into one shape — and it turns a channel topic into a live query in one loop.
@@ -63,7 +59,3 @@ Guardrails: 1024 live subscriptions per watcher, dropping a subscription unregis
 
 > [!TIP]
 > **Deep dive:** [the long-form guide](../REACTIVE.md), with every option and edge case.
-
----
-
-[← Embeddings & vectors](vectors.md) · [Documentation index](../README.md) · [The key/value store →](kv.md)
