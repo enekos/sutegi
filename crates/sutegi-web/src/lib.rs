@@ -16,7 +16,7 @@ use std::time::Duration;
 pub use sutegi_http::{
     Body, Limits, Method, Request, RequestBody, Response, SseSink, StreamSink, UploadLimits,
 };
-use sutegi_json::Json;
+use sutegi_json::{Json, Number};
 
 mod access;
 mod download;
@@ -2018,7 +2018,9 @@ fn infer_json_type(s: &str) -> Json {
         Json::Bool(true)
     } else if s == "false" {
         Json::Bool(false)
-    } else if let Ok(n) = s.parse::<f64>() {
+    } else if let Ok(n) = s.parse::<Number>() {
+        // Strict JSON grammar and exact: `007` and `1e` stay strings, and a
+        // 19-digit id is not rounded through f64.
         Json::Num(n)
     } else {
         Json::Str(s.to_string())
@@ -2064,6 +2066,15 @@ mod tests {
     /// Compile-then-match, the way the service closure does it.
     fn match_pattern(pattern: &str, path: &str) -> Option<Params> {
         match_segs(&compile_pattern(pattern), &split_segments(path))
+    }
+
+    #[test]
+    fn form_numbers_are_exact_json_numbers() {
+        let form = form_to_json("id=9007199254740993&zip=007&n=1.5&x=inf");
+        assert_eq!(form["id"].as_i64(), Some(9_007_199_254_740_993));
+        assert_eq!(form["zip"].as_str(), Some("007"));
+        assert_eq!(form["n"].as_f64(), Some(1.5));
+        assert_eq!(form["x"].as_str(), Some("inf"));
     }
 
     #[test]

@@ -377,7 +377,7 @@ pub fn hybrid_search<B: Backend>(
         .filter_map(|(id, score)| {
             by_id.remove(&id).map(|row| match row {
                 Json::Obj(mut pairs) => {
-                    pairs.insert("_score".into(), Json::Num(score));
+                    pairs.insert("_score".into(), Json::num(score));
                     Json::Obj(pairs)
                 }
                 other => other,

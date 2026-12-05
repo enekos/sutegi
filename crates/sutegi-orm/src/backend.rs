@@ -694,7 +694,9 @@ pub mod row {
 
     pub fn get_i64(row: &Json, name: &str) -> Result<i64, String> {
         match col(row, name)? {
-            Json::Num(n) => Ok(*n as i64),
+            Json::Num(n) => n
+                .as_i64()
+                .ok_or_else(|| format!("column '{}' is not an integer that fits i64", name)),
             Json::Bool(b) => Ok(*b as i64),
             Json::Str(s) => s
                 .trim()
@@ -706,7 +708,7 @@ pub mod row {
 
     pub fn get_f64(row: &Json, name: &str) -> Result<f64, String> {
         match col(row, name)? {
-            Json::Num(n) => Ok(*n),
+            Json::Num(n) => Ok(n.as_f64()),
             Json::Str(s) => s
                 .trim()
                 .parse()
@@ -727,7 +729,7 @@ pub mod row {
     pub fn get_bool(row: &Json, name: &str) -> Result<bool, String> {
         match col(row, name)? {
             Json::Bool(b) => Ok(*b),
-            Json::Num(n) => Ok(*n != 0.0),
+            Json::Num(n) => Ok(n.as_f64() != 0.0),
             Json::Str(s) => Ok(matches!(s.trim(), "1" | "true" | "TRUE" | "yes")),
             _ => Err(format!("column '{}' is not a boolean", name)),
         }
@@ -839,7 +841,7 @@ mod tests {
     #[test]
     fn row_extractors_tolerate_sqlite_quirks() {
         let row = Json::obj(vec![
-            ("n", Json::Num(7.0)),
+            ("n", Json::num(7.0)),
             ("done", Json::int(1)),
             ("name", Json::str("x")),
             ("ratio", Json::str("2.5")),
@@ -856,6 +858,17 @@ mod tests {
             None
         );
         assert_eq!(row::opt_string(&row, "name").unwrap().as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn get_i64_is_exact_or_an_error() {
+        // A bigint id past 2^53 reads back as itself, not its f64 neighbour —
+        // otherwise an update "by id" lands on another row.
+        let row = Json::parse(r#"{"id":9007199254740993,"big":1e19,"half":2.5}"#).unwrap();
+        assert_eq!(row::get_i64(&row, "id").unwrap(), 9_007_199_254_740_993);
+        // Out of range or fractional is an error, never a saturated/truncated id.
+        assert!(row::get_i64(&row, "big").is_err());
+        assert!(row::get_i64(&row, "half").is_err());
     }
 
     /// A hand-rolled in-memory `Backend` proving the default methods

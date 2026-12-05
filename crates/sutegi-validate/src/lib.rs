@@ -158,7 +158,7 @@ fn check_rule(field: &str, rule: &Rule, value: &Json, errors: &mut ValidationErr
             }
         }
         Rule::Integer => {
-            let ok = matches!(value, Json::Num(n) if n.fract() == 0.0);
+            let ok = matches!(value, Json::Num(n) if n.is_integer());
             if !ok {
                 errors.add(field, format!("The {} must be an integer.", field));
             }
@@ -334,7 +334,7 @@ fn validate_node(schema: &Json, value: &Json, path: &str, errors: &mut Validatio
             "object" => matches!(value, Json::Obj(_)),
             "array" => matches!(value, Json::Arr(_)),
             "string" => matches!(value, Json::Str(_)),
-            "integer" => matches!(value, Json::Num(n) if n.fract() == 0.0),
+            "integer" => matches!(value, Json::Num(n) if n.is_integer()),
             "number" => matches!(value, Json::Num(_)),
             "boolean" => matches!(value, Json::Bool(_)),
             "null" => matches!(value, Json::Null),
@@ -356,13 +356,14 @@ fn validate_node(schema: &Json, value: &Json, path: &str, errors: &mut Validatio
 
     match value {
         Json::Num(n) => {
+            let n = n.as_f64();
             if let Some(min) = schema.get("minimum").and_then(|j| j.as_f64())
-                && *n < min
+                && n < min
             {
                 errors.add(label, format!("must be >= {}", min));
             }
             if let Some(max) = schema.get("maximum").and_then(|j| j.as_f64())
-                && *n > max
+                && n > max
             {
                 errors.add(label, format!("must be <= {}", max));
             }

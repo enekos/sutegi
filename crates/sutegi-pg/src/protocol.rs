@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
-use sutegi_json::Json;
+use sutegi_json::{Json, Number};
 
 use crate::crypto;
 use crate::{Config, PgValue};
@@ -686,10 +686,16 @@ fn decode_value(oid: i32, raw: &[u8]) -> Json {
             .parse::<i64>()
             .map(Json::int)
             .unwrap_or_else(|_| Json::str(text.into_owned())), // int8/int2/int4/oid
-        700 | 701 | 1700 => text
+        700 | 701 => text
             .parse::<f64>()
+            .map(Json::num)
+            .unwrap_or_else(|_| Json::str(text.into_owned())), // float4/float8
+        // numeric: exact (every digit kept, see `Number`), never via f64. Its
+        // `NaN`/`Infinity` have no JSON number form and stay strings.
+        1700 => text
+            .parse::<Number>()
             .map(Json::Num)
-            .unwrap_or_else(|_| Json::str(text.into_owned())), // float4/float8/numeric
+            .unwrap_or_else(|_| Json::str(text.into_owned())),
         // json (114) / jsonb (3802): decode straight into structured JSON, so a
         // JSON column arrives as a real object/array, not a string.
         114 | 3802 => Json::parse(&text).unwrap_or_else(|_| Json::str(text.into_owned())),
@@ -899,8 +905,30 @@ mod tests {
         assert_eq!(decode_value(16, b"t"), Json::Bool(true));
         assert_eq!(decode_value(16, b"f"), Json::Bool(false));
         assert_eq!(decode_value(23, b"42"), Json::int(42));
-        assert_eq!(decode_value(701, b"2.5"), Json::Num(2.5));
+        assert_eq!(decode_value(701, b"2.5"), Json::num(2.5));
         assert_eq!(decode_value(25, b"hello"), Json::str("hello"));
+    }
+
+    #[test]
+    fn decodes_int8_and_numeric_exactly() {
+        // int8 past 2^53 must not round to its f64 neighbour.
+        let id = decode_value(20, b"9007199254740993");
+        assert_eq!(id.as_i64(), Some(9_007_199_254_740_993));
+        assert_eq!(id.to_string(), "9007199254740993");
+        assert_eq!(
+            decode_value(20, b"-9223372036854775808").as_i64(),
+            Some(i64::MIN)
+        );
+        // numeric keeps every digit (money must not pass through f64)...
+        let money = decode_value(1700, b"12345678901234567.89");
+        assert_eq!(money.to_string(), "12345678901234567.89");
+        assert_eq!(decode_value(1700, b"1.50").to_string(), "1.5");
+        assert_eq!(decode_value(1700, b"42").as_i64(), Some(42));
+        let huge = "123456789012345678901234567890";
+        assert_eq!(decode_value(1700, huge.as_bytes()).to_string(), huge);
+        // ...and numeric's non-JSON specials stay readable instead of `null`.
+        assert_eq!(decode_value(1700, b"NaN"), Json::str("NaN"));
+        assert_eq!(decode_value(1700, b"Infinity"), Json::str("Infinity"));
     }
 
     #[test]
