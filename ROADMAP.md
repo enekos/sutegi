@@ -30,9 +30,9 @@ AI agent as a first-class user.*
   not be hand-rolled is not) and `PlainHttp` (pure std, and it *refuses* https rather than
   pretending). Server-side termination is still a proxy's job, and there is no in-tree TLS
   implementation.
-- **Two headline features are weaker than they read.** Release profile is `panic = "abort"`,
-  so supervision-tree crash-restart is dev/test semantics only — in production you are
-  relying on the pod restarting. And `cross_pod()` on SQLite reports the weaker guarantee
+- **One headline feature is weaker than it reads.** (Supervision restarts are real in
+  production now: the release profile is `panic = "unwind"` with overflow checks.)
+  `cross_pod()` on SQLite reports the weaker guarantee
   honestly, which is good, but means "durable queue" means two different things depending
   on backend.
 - **The perf gate cries wolf.** `make bench-compare` fails on unmodified master; two runs
@@ -63,8 +63,7 @@ production will not honour.
       trustworthy or gone. Pick one. A gate bypassed by habit trains you to ignore CI.
 - [ ] **A `LIMITATIONS.md` that leads with the hard parts**, linked from the README's first
       screen: no TLS in either direction and what that means operationally (a proxy is
-      mandatory; outbound HTTPS needs `curl` or a sidecar); `panic = "abort"` vs supervision
-      restart; per-backend queue guarantees; the blocking-thread concurrency model and where
+      mandatory; outbound HTTPS needs `curl` or a sidecar); per-backend queue guarantees; the blocking-thread concurrency model and where
       it stops scaling.
 - [ ] **GH Pages docs refresh.** The published docs still describe the pre-realtime story.
       Stale docs on a public framework are worse than no docs — they are a promise you
@@ -116,8 +115,6 @@ Bold, and the only milestone that changes what sutegi *is*.
 
 Only after M1–M3. These are known, specced, and not urgent.
 
-- [ ] Supervision under `panic = "unwind"`: measure the binary-size and perf cost, then
-      either offer it as a profile or document the limitation permanently.
 - [ ] P6 single-binary deploy — productize horma's proven `include_str!` embed as a scaffold
       option.
 - [ ] Deferred from the Postgres-parity SDD: GIN-index emission from `#[model(searchable)]`,

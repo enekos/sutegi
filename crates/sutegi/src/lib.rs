@@ -452,10 +452,10 @@ pub mod prelude {
     pub use sutegi_json::Json;
     pub use sutegi_web::{
         AccessLog, App, Ctx, Error, Group, IntoResponse, Limits, ListenerCtx, Method, Mw, Params,
-        Request, Response, SseSink, StreamSink, ToolCtx, basic, bearer, cors, cors_credentialed,
-        cors_preflight, cors_preflight_credentialed, form_body, html, json, json_body, logger, mw,
-        no_content, not_found, query_params, rate_limit, redirect, schema, secure_headers, sse,
-        status, stream, text,
+        RateLimit, Request, Response, SseSink, StreamSink, ToolCtx, basic, bearer, cors,
+        cors_credentialed, cors_preflight, cors_preflight_credentialed, form_body, html, json,
+        json_body, logger, mw, no_content, not_found, query_params, rate_limit, redirect, schema,
+        secure_headers, sse, status, stream, text,
     };
     pub use sutegi_web::{
         Disposition, Lifecycle, Phase, RequestBody, UploadLimits, download, download_with,
@@ -463,8 +463,8 @@ pub mod prelude {
 
     #[cfg(feature = "events")]
     pub use sutegi_events::{
-        Aggregate, EventError, EventStore, Expected, NewEvent, ProjectionWorkers, Projections,
-        StoredEvent, event,
+        Aggregate, EventError, EventStore, Expected, NewEvent, ProjectionStatus, ProjectionWorkers,
+        Projections, StoredEvent, event,
     };
     #[cfg(feature = "orm")]
     pub use sutegi_orm::migrate::{Migration, Migrator};
@@ -491,8 +491,9 @@ pub mod prelude {
     #[cfg(feature = "actors")]
     pub use sutegi_actors::{
         Actor, ActorRef, ActorState, ActorStatus, AskError, ChildSpec, ExitReason,
-        Opts as ActorOpts, Registry as ActorRegistry, ReplyTo, Restart, Strategy, Supervisor,
-        SupervisorHandle, SupervisorState, SupervisorStatus, TellError, spawn, spawn_opts,
+        Opts as ActorOpts, Registry as ActorRegistry, ReplyTo, Restart, StartError, Strategy,
+        Supervisor, SupervisorHandle, SupervisorState, SupervisorStatus, TellError, spawn,
+        spawn_opts,
     };
 
     #[cfg(feature = "presence")]
@@ -516,9 +517,9 @@ pub mod prelude {
 
     #[cfg(feature = "auth")]
     pub use sutegi_auth::{
-        ApiToken, Auth, Identified, Remember, Throttle, Tokens, User, Users, hash_password,
-        needs_rehash, require_auth, require_csrf, require_role, require_token, require_verified,
-        token_user, verify_password,
+        ApiToken, ApiTokens, Auth, Identified, Redeemed, Remember, Throttle, Tokens, User, Users,
+        hash_password, needs_rehash, require_auth, require_csrf, require_role, require_token,
+        require_verified, token_user, verify_password,
     };
 
     #[cfg(feature = "template")]

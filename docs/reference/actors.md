@@ -35,7 +35,7 @@ let sup = Supervisor::new("pipeline")
     .child(ChildSpec::new("flaky-api", || ApiClient::new())
         .restart(Restart::Transient)        // Permanent | Transient | Temporary
         .backoff(Duration::from_millis(250)))
-    .start();
+    .start()?;                              // Err if a factory panics on first start
 
 App::new("myapp").actors(sup.registry()).serve()?;   // GET /__actors
 ```

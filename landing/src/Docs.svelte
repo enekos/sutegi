@@ -1628,7 +1628,7 @@ let sup = Supervisor::new("pipeline")
     .child(ChildSpec::new("flaky-api", || ApiClient::new())
         .restart(Restart::Transient)        // Permanent | Transient | Temporary
         .backoff(Duration::from_millis(250)))
-    .start();
+    .start()?;                              // Err if a factory panics on first start
 
 App::new("myapp").actors(sup.registry()).serve()?;   // GET /__actors`;
 
@@ -3212,8 +3212,9 @@ let (result, records) = log::capture(|| svc(request));`;
           {@render diagram(dAuthLogin, 'Login: throttle, verify the password, then mint a fresh session and a remember cookie.')}
           <h3 class="h3">What the production pieces do</h3>
           <ul class="list">
-            <li><strong class="text-white">Remember me</strong> — selector/validator cookies where only the validator&rsquo;s SHA-256 is stored, the validator <em>rotates on every use</em> (a stolen-then-replayed copy revokes the row, surfacing the theft), tokens are bound to the password hash at mint, and server-side expiry (default 30 days) ignores whatever the client claims.</li>
-            <li><strong class="text-white">Sessions bound to the password hash</strong> — <code>login</code> stamps a fingerprint of the current PHC string into the signed session, and a stale binding reads as anonymous. Changing a password logs out every other device on its next store-checking request.</li>
+            <li><strong class="text-white">Remember me</strong> — selector/validator cookies where only the validator&rsquo;s SHA-256 is stored, the validator <em>rotates on every use</em> (a stolen-then-replayed copy revokes the row, surfacing the theft), tokens are bound to the user&rsquo;s credential generation at mint, and server-side expiry (default 30 days) ignores whatever the client claims. Rotation is a compare-and-swap; the just-rotated validator keeps working for 30&nbsp;s so parallel tabs are not mistaken for theft.</li>
+            <li><strong class="text-white">Revocable sessions</strong> — sessions carry the user&rsquo;s credential generation and a per-login id. A password change or reset, or <code>logout_everywhere</code>, advances the generation and kills every session and remember token; <code>logout</code> revokes the presented session server-side, so a copied cookie dies with it. A reset also revokes API tokens when a token store is attached.</li>
+            <li><strong class="text-white">Bound links</strong> — verification links bind to the address they were mailed to; reset links bind to the generation and address and apply as a compare-and-swap, so exactly one of two concurrent uses wins.</li>
             <li><strong class="text-white">Login throttling</strong> — a DB-backed fixed window (default 5 attempts / 60&nbsp;s, keyed however you like; the convention is <code>login:&lt;email&gt;|&lt;ip&gt;</code>), so every pod counts the same attempts.</li>
             <li><strong class="text-white">CSRF</strong> — a token minted inside the signed session and compared in constant time; the <code>require_csrf</code> guard enforces <code>X-CSRF-Token</code> on mutating methods (419, Laravel&rsquo;s &ldquo;Page Expired&rdquo;) while passing reads and <code>Authorization</code>-header callers.</li>
             <li><strong class="text-white">Auto-rehash at login</strong> — a verified password whose stored iteration count is below the store&rsquo;s is transparently re-hashed (best-effort; a rehash failure never fails a valid login). Raise the work factor once and the fleet upgrades itself credential-by-credential.</li>
@@ -3313,9 +3314,10 @@ let (result, records) = log::capture(|| svc(request));`;
           <p>
             Every request is signed with the <strong class="text-white">real payload hash</strong>
             (<code>x-amz-content-sha256</code>, never <code>UNSIGNED-PAYLOAD</code>), so a body altered in flight is
-            refused by the store — integrity that holds even over <code>PlainHttp</code>. Uploads and downloads are
-            <code>ETag</code>-verified when the store reports a plain MD5 (multipart and encrypted ETags are skipped,
-            not faked; <code>verify_etag(false)</code> opts out). <code>list</code> follows continuation tokens and is
+            refused by the store — integrity that holds even over <code>PlainHttp</code>. Uploads also carry a signed
+            <code>x-amz-checksum-sha256</code> the store verifies and keeps; downloads ask for it back and check it,
+            falling back to the <code>ETag</code> only when it is provably an MD5 (no SSE-KMS or SSE-C), so encrypted
+            buckets work (<code>verify_integrity(false)</code> opts out). <code>list</code> follows continuation tokens and is
             bounded by <code>max_list_keys</code> (default 100,000), so a ten-million-object bucket
             <strong class="text-white">errors instead of silently truncating</strong>. Signing is verified against
             AWS&rsquo;s published known-answer vectors, for presigned URLs and signed headers alike.
@@ -3626,10 +3628,15 @@ let (result, records) = log::capture(|| svc(request));`;
           <h2 class="h2">Security posture</h2>
           <p>
             sutegi ships panic isolation, bounded bodies and headers, two slowloris deadlines, capped keep-alive,
-            per-IP rate limiting, secure-header and CORS middleware, bearer/basic guards, signed-cookie sessions with
-            server-side expiry, CSRF tokens, login throttling and hash-bound sessions. Passwords are
-            PBKDF2-HMAC-SHA256 PHC strings; agent tokens are stored hashed. 5xx messages never reach the client. The
-            query builder guards identifiers, the search grammar sanitizes input before it can reach engine syntax,
+            a first-byte timeout and a connection-age cap so idle or dripping clients cannot pin workers, per-IP rate
+            limiting with a bounded client table and opt-in trusted proxies, throttled ops-guard failures,
+            secure-header and CORS middleware, bearer/basic guards, encrypted (ChaCha20-Poly1305) cookie sessions
+            with server-side expiry, server-side logout and revocable credential generations, CSRF tokens and login
+            throttling. Passwords are PBKDF2-HMAC-SHA256 PHC strings with bounded iteration counts; agent tokens are
+            stored hashed. 5xx messages never reach the client, including from guards and panicking handlers.
+            Downloads of user content are <code>nosniff</code>, sandboxed, and attachments unless passive media;
+            templates scheme-check URL attributes and the <code>json</code> filter is script-safe. The query builder
+            guards identifiers and refuses reserved words, the search grammar sanitizes input before it can reach engine syntax,
             JSON paths and search queries are bound as parameters, and the fuzz and differential harness runs as a
             required CI gate.
           </p>

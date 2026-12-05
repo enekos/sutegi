@@ -77,8 +77,9 @@ sequenceDiagram
 
 ## What the production pieces do
 
-- **Remember me** — selector/validator cookies where only the validator’s SHA-256 is stored, the validator *rotates on every use* (a stolen-then-replayed copy revokes the row, surfacing the theft), tokens are bound to the password hash at mint, and server-side expiry (default 30 days) ignores whatever the client claims.
-- **Sessions bound to the password hash** — `login` stamps a fingerprint of the current PHC string into the signed session, and a stale binding reads as anonymous. Changing a password logs out every other device on its next store-checking request.
+- **Remember me** — selector/validator cookies where only the validator’s SHA-256 is stored, the validator *rotates on every use* (a stolen-then-replayed copy revokes the row, surfacing the theft), tokens are bound to the user’s credential generation at mint, and server-side expiry (default 30 days) ignores whatever the client claims. Rotation is a compare-and-swap; the just-rotated validator keeps working for 30 s so parallel tabs are not mistaken for theft.
+- **Revocable sessions** — sessions carry the user’s credential generation and a per-login id. A password change or reset, or `logout_everywhere`, advances the generation and kills every session and remember token; `logout` revokes the presented session server-side, so a copied cookie dies with it. A reset also revokes API tokens when a token store is attached.
+- **Bound links** — verification links bind to the address they were mailed to; reset links bind to the generation and address and apply as a compare-and-swap, so exactly one of two concurrent uses wins.
 - **Login throttling** — a DB-backed fixed window (default 5 attempts / 60 s, keyed however you like; the convention is `login:<email>|<ip>`), so every pod counts the same attempts.
 - **CSRF** — a token minted inside the signed session and compared in constant time; the `require_csrf` guard enforces `X-CSRF-Token` on mutating methods (419, Laravel’s “Page Expired”) while passing reads and `Authorization`-header callers.
 - **Auto-rehash at login** — a verified password whose stored iteration count is below the store’s is transparently re-hashed (best-effort; a rehash failure never fails a valid login). Raise the work factor once and the fleet upgrades itself credential-by-credential.
