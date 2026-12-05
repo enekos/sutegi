@@ -55,13 +55,15 @@ impl Pool {
     }
 
     /// Check a connection out, run `f`, and return the connection to the pool.
-    /// A connection that errors mid-use is dropped rather than reused, and so
-    /// is one whose `f` panicked — its slot is released either way.
+    /// A transaction `f` left open — committed or not, on `Ok` or `Err` — is
+    /// rolled back before the next caller sees the connection. A connection
+    /// that broke, that cannot be returned to idle, or whose `f` panicked is
+    /// dropped instead; its slot is released either way.
     pub fn with<T>(&self, f: impl FnOnce(&mut Client) -> Result<T, String>) -> Result<T, String> {
         let mut client = self.checkout()?;
         let slot = self.reserve_slot();
         let result = f(&mut client);
-        if result.is_err() && !client.ping() {
+        if !client.reset() {
             drop(slot);
         } else {
             DropGuard::dismiss(slot);

@@ -110,3 +110,20 @@ fn with_lock_runs_exactly_one_of_two_racers() {
         .collect();
     assert_eq!(ran.iter().filter(|r| **r).count(), 1, "ran: {ran:?}");
 }
+
+#[test]
+fn a_lock_wait_longer_than_the_io_timeout_is_a_miss_not_an_error() {
+    let Some(pg) = db() else {
+        eprintln!("skipping: SUTEGI_PG_TEST_URL not set");
+        return;
+    };
+    let mut cfg = pg.pool().config().clone();
+    cfg.timeout = Some(Duration::from_millis(300));
+    let short_io = Pg::new(sutegi_orm::pg::Pool::new(cfg, 2));
+
+    let _held = pg.try_lock("pg-lock-long-wait").unwrap().expect("acquire");
+    let miss = short_io
+        .lock("pg-lock-long-wait", Duration::from_millis(900))
+        .expect("a lock timeout is Ok(None), not an I/O error");
+    assert!(miss.is_none());
+}

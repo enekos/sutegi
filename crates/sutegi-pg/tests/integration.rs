@@ -10,7 +10,7 @@
 //! ```
 
 use sutegi_json::Json;
-use sutegi_pg::{Client, Config, PgValue, Pool};
+use sutegi_pg::{Client, Config, PgValue, Pool, TxStatus};
 
 fn url() -> Option<String> {
     std::env::var("SUTEGI_PG_TEST_URL").ok()
@@ -212,4 +212,137 @@ fn reports_sql_errors() {
     // Connection must still be usable after a query error (Sync recovers it).
     let ok = client.query("SELECT 1 AS one", &[]).unwrap();
     assert_eq!(ok[0].get("one").and_then(Json::as_i64), Some(1));
+}
+
+fn count(client: &mut Client, sql: &str) -> i64 {
+    let rows = client.query(sql, &[]).unwrap();
+    rows[0].get("c").and_then(Json::as_i64).unwrap()
+}
+
+#[test]
+fn pool_rolls_back_a_transaction_its_borrower_left_open() {
+    let url = require_db!();
+    let cfg = Config::from_url(&url).unwrap();
+    let pool = Pool::new(cfg.clone(), 1);
+    pool.batch("DROP TABLE IF EXISTS pg_it_leftover_tx")
+        .unwrap();
+    pool.batch("CREATE TABLE pg_it_leftover_tx (n INTEGER NOT NULL)")
+        .unwrap();
+
+    // BEGIN, write, then bail out without COMMIT or ROLLBACK.
+    let err = pool.with(|c| {
+        c.batch("BEGIN")?;
+        c.execute("INSERT INTO pg_it_leftover_tx (n) VALUES (1)", &[])?;
+        Err::<(), _>("caller gave up".to_string())
+    });
+    assert!(err.is_err());
+    // Same again on the Ok path.
+    pool.with(|c| {
+        c.batch("BEGIN")?;
+        c.execute("INSERT INTO pg_it_leftover_tx (n) VALUES (2)", &[])
+    })
+    .unwrap();
+
+    // The next borrower's autocommit write must land on its own, not inside
+    // the abandoned transaction.
+    pool.execute("INSERT INTO pg_it_leftover_tx (n) VALUES (3)", &[])
+        .unwrap();
+    let mut observer = Client::connect(&cfg).unwrap();
+    let rows = observer
+        .query("SELECT n FROM pg_it_leftover_tx ORDER BY n", &[])
+        .unwrap();
+    let seen: Vec<i64> = rows
+        .iter()
+        .filter_map(|r| r.get("n").and_then(Json::as_i64))
+        .collect();
+    assert_eq!(seen, vec![3]);
+    pool.batch("DROP TABLE pg_it_leftover_tx").unwrap();
+}
+
+#[test]
+fn failing_executes_do_not_leak_prepared_statements() {
+    let url = require_db!();
+    let mut client = Client::connect(&Config::from_url(&url).unwrap()).unwrap();
+    client
+        .batch("CREATE TEMP TABLE pg_it_uniq (n INTEGER PRIMARY KEY); INSERT INTO pg_it_uniq VALUES (1)")
+        .unwrap();
+    // Parse succeeds, Execute hits the unique violation — every time, so
+    // the statement never once round-trips cleanly.
+    for _ in 0..20 {
+        let err = client
+            .execute("INSERT INTO pg_it_uniq (n) VALUES ($1)", &[PgValue::Int(1)])
+            .unwrap_err();
+        assert!(err.contains("23505"), "{err}");
+    }
+    let stmts = count(
+        &mut client,
+        "SELECT COUNT(*) AS c FROM pg_prepared_statements \
+         WHERE statement LIKE 'INSERT INTO pg_it_uniq%'",
+    );
+    assert_eq!(stmts, 1, "one INSERT text, one server-side statement");
+}
+
+#[test]
+fn a_timed_out_statement_is_cancelled_on_the_server() {
+    let url = require_db!();
+    let mut cfg = Config::from_url(&url).unwrap();
+    let mut observer = Client::connect(&cfg).unwrap();
+    cfg.timeout = Some(std::time::Duration::from_millis(500));
+    let mut client = Client::connect(&cfg).unwrap();
+
+    let marker = format!("pg_it_cancel_{}", std::process::id());
+    let err = client
+        .query(&format!("SELECT pg_sleep(60) AS {marker}"), &[])
+        .unwrap_err();
+    assert!(err.contains("cancel request sent"), "{err}");
+
+    // Closing a socket does not stop a running statement; the CancelRequest
+    // does. Give the server a moment to act on it.
+    let probe = format!(
+        "SELECT COUNT(*) AS c FROM pg_stat_activity \
+         WHERE state = 'active' AND query LIKE '%{marker}%' AND pid <> pg_backend_pid()"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while count(&mut observer, &probe) > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "statement still running on the server after the client timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn session_settings_are_pinned_at_startup() {
+    let url = require_db!();
+    let mut client = Client::connect(&Config::from_url(&url).unwrap()).unwrap();
+    let rows = client
+        .query(
+            "SELECT current_setting('client_encoding') AS enc, \
+                    current_setting('DateStyle') AS ds, \
+                    current_setting('TimeZone') AS tz",
+            &[],
+        )
+        .unwrap();
+    let get = |k: &str| rows[0].get(k).and_then(Json::as_str).unwrap().to_string();
+    assert_eq!(get("enc"), "UTF8");
+    assert_eq!(get("ds"), "ISO, MDY");
+    assert_eq!(get("tz"), "UTC");
+}
+
+#[test]
+fn commit_of_an_aborted_transaction_is_an_error() {
+    let url = require_db!();
+    let mut client = Client::connect(&Config::from_url(&url).unwrap()).unwrap();
+    assert_eq!(client.tx_status(), TxStatus::Idle);
+    client.batch("BEGIN").unwrap();
+    assert_eq!(client.tx_status(), TxStatus::InTransaction);
+    assert!(client.query("SELECT 1/0 AS boom", &[]).is_err());
+    assert_eq!(client.tx_status(), TxStatus::Failed);
+    let err = client.commit().unwrap_err();
+    assert!(err.contains("rolled back"), "{err}");
+    assert_eq!(client.tx_status(), TxStatus::Idle);
+
+    client.batch("BEGIN").unwrap();
+    client.commit().expect("a healthy transaction commits");
 }

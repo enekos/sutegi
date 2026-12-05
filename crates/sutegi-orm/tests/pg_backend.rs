@@ -298,3 +298,39 @@ fn kv_store_over_postgres() {
 
     db.pool().batch("DROP TABLE orm_pg_kv").unwrap();
 }
+
+#[test]
+fn transaction_that_swallowed_an_error_is_rolled_back_and_reported() {
+    let Some(pg) = db() else {
+        eprintln!("skipping: SUTEGI_PG_TEST_URL not set");
+        return;
+    };
+    pg.pool()
+        .batch("DROP TABLE IF EXISTS orm_pg_swallowed")
+        .unwrap();
+    pg.pool()
+        .batch("CREATE TABLE orm_pg_swallowed (n BIGINT PRIMARY KEY)")
+        .unwrap();
+
+    let result = pg.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO orm_pg_swallowed (n) VALUES (?)",
+            &[Value::Int(1)],
+        )?;
+        // A failing statement aborts the transaction; the closure shrugs it
+        // off and reports success anyway.
+        let _ = tx.execute(
+            "INSERT INTO orm_pg_swallowed (n) VALUES (?)",
+            &[Value::Int(1)],
+        );
+        Ok(())
+    });
+    let err = result.expect_err("COMMIT of an aborted transaction must not be Ok");
+    assert!(err.contains("rolled back"), "{err}");
+
+    let rows = pg
+        .query("SELECT COUNT(*) AS c FROM orm_pg_swallowed", &[])
+        .unwrap();
+    assert_eq!(rows[0].get("c").and_then(Json::as_i64), Some(0));
+    pg.pool().batch("DROP TABLE orm_pg_swallowed").unwrap();
+}
