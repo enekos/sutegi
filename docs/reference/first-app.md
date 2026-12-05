@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Installation](installation.md) · [Documentation index](../README.md) · [Configuration →](configuration.md)
-
 # Your first app
 
 A handler is a closure that takes a single `&Ctx` and returns anything that implements `IntoResponse`. Register routes fluently on the `App`, then call `.serve()` — that one call reads `HOST`/`PORT`/`WORKERS` from the environment (or `argv[1]`) and, with the `graceful` feature, drains in-flight requests on `SIGTERM`.
@@ -35,7 +31,3 @@ curl -H 'Authorization: Bearer dev-token' localhost:8080/__introspect
 > **You already have an agent surface**
 >
 > Notice you never wrote `/__introspect`. Every route you register is reflected there automatically — the foundation of the [agent surface](agents.md).
-
----
-
-[← Installation](installation.md) · [Documentation index](../README.md) · [Configuration →](configuration.md)

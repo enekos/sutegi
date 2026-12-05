@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Reactive queries](reactive.md) · [Documentation index](../README.md) · [Models →](models.md)
-
 # The key/value store
 
 `Kv<B>` is a namespaced JSON key/value store over *either* backend — one table, single-statement reads and writes — handy for config, feature flags, cached values, or small shared state that does not deserve a schema. Values are arbitrary `Json`; keys are grouped by namespace.
@@ -33,7 +29,3 @@ App::new("settings")
 ```
 
 On a single SQLite node it is the natural home for config and flags; on Postgres it works for small *shared* state. It is ordinary application state — no `Arc<Mutex<…>>`.
-
----
-
-[← Reactive queries](reactive.md) · [Documentation index](../README.md) · [Models →](models.md)

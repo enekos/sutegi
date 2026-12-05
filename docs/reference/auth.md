@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← File storage](storage.md) · [Documentation index](../README.md) · [Crypto primitives →](crypto.md)
-
 # Authentication
 
 The `auth` feature is a complete user system over either backend — everything Laravel’s auth scaffolding does, with no third-party dependency. `Users` handles registration and authentication with PBKDF2-HMAC-SHA256 passwords (600k iterations by default, per OWASP; the hash never leaves the store). `Auth` issues signed-cookie logins. `Tokens` mints `stg_` bearer tokens for agents. The guards are just middleware you attach to a group.
@@ -111,7 +107,3 @@ flowchart TD
 > **Verification & reset**
 >
 > Add the `auth-mail` feature and `AuthMail` for email verification and password-reset flows: built-in text+HTML templates, signed expiring links (24 h / 1 h), no state tables. Reset tokens are enumeration-safe (an unknown email is a silent `Ok`) and bound to the current password hash — the moment the password changes, every outstanding link dies, which makes them single-use without storing anything.
-
----
-
-[← File storage](storage.md) · [Documentation index](../README.md) · [Crypto primitives →](crypto.md)

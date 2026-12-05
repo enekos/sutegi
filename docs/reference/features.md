@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Configuration](configuration.md) · [Documentation index](../README.md) · [Directory structure →](layout.md)
-
 # Feature flags
 
 sutegi’s pillars are Cargo features on the facade crate. Only `json`, `http`, `web` and `crypto` are compiled unconditionally; everything else is opt-in, so your binary contains exactly the surface you use. The defaults are `derive`, `orm`, `validate`.
@@ -32,7 +28,3 @@ Features compose the obvious way: `auth` implies `session` + `orm`, `channels` i
 > **There is no `ai` feature any more**
 >
 > It was removed in 0.6.0. The tool surface — `App::tool`/`stream_tool`, the `schema` helpers, `ToolCtx`, `/__tools` — lives in `sutegi-web` and is always compiled. Drop `ai` from your feature list; no code change is needed.
-
----
-
-[← Configuration](configuration.md) · [Documentation index](../README.md) · [Directory structure →](layout.md)

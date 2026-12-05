@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Event sourcing](events.md) · [Documentation index](../README.md) · [Queues →](queues.md)
-
 # Mail
 
 The `mail` feature gives you an `Email` builder with real RFC 2822/MIME rendering (multipart/alternative, encoded-words, header-injection folding) and a one-method `Transport` seam. Built-in drivers cover `log` (dev default — messages print, nothing escapes), `memory` (test assertions), a pure-std `smtp` client (EHLO, AUTH PLAIN/LOGIN, dot-stuffing) and `sendmail` (pipe to the local Postfix — the VPS shape); `Mailer::from_env()` picks one from `MAIL_*`.
@@ -50,7 +46,3 @@ impl Transport for Resend {
 > **The SMTP client has no TLS**
 >
 > Same stance as the Postgres driver: point it at an in-cluster relay or Mailpit on `localhost:1025`. For hosted delivery over the public internet, a Resend/SendGrid/Postmark/SES adapter is ~10 lines over any HTTP client — the same seam that lets sutegi dodge the TLS wall until it lands (see [the posture page](honesty.md)).
-
----
-
-[← Event sourcing](events.md) · [Documentation index](../README.md) · [Queues →](queues.md)

@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Migrations](migrations.md) · [Documentation index](../README.md) · [Advisory locks →](advisory.md)
-
 # Locks, isolation, bulk
 
 Four throughput and correctness primitives, all through the same `Backend` seam and all gated on the capability bits above.
@@ -87,7 +83,3 @@ sequenceDiagram
 
 > [!TIP]
 > **Deep dive:** [the long-form guide](../CONCURRENCY.md), with every option and edge case.
-
----
-
-[← Migrations](migrations.md) · [Documentation index](../README.md) · [Advisory locks →](advisory.md)

@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Crypto primitives](crypto.md) · [Documentation index](../README.md) · [Backends & capabilities →](backend.md)
-
 # Security posture
 
 sutegi ships panic isolation, bounded bodies and headers, two slowloris deadlines, capped keep-alive, a first-byte timeout and a connection-age cap so idle or dripping clients cannot pin workers, per-IP rate limiting with a bounded client table and opt-in trusted proxies, throttled ops-guard failures, secure-header and CORS middleware, bearer/basic guards, encrypted (ChaCha20-Poly1305) cookie sessions with server-side expiry, server-side logout and revocable credential generations, CSRF tokens and login throttling. Passwords are PBKDF2-HMAC-SHA256 PHC strings with bounded iteration counts; agent tokens are stored hashed. 5xx messages never reach the client, including from guards and panicking handlers. Downloads of user content are `nosniff`, sandboxed, and attachments unless passive media; templates scheme-check URL attributes and the `json` filter is script-safe. The query builder guards identifiers and refuses reserved words, the search grammar sanitizes input before it can reach engine syntax, JSON paths and search queries are bound as parameters, and the fuzz and differential harness runs as a required CI gate.
@@ -17,7 +13,3 @@ The S3 path is hardened in the places subprocess-based HTTP usually is not: cred
 > **Read this before deploying to hostile traffic**
 >
 > The honest limits are laid out on the [Is it production-ready?](honesty.md) page: no TLS yet (terminate at the LB; keep PG/SMTP in-cluster), no independent security audit, and auth-path timing that is defended but not yet measured. Deploy within a trusted network boundary, and do not put the hand-rolled crypto directly in front of the open internet until those gaps are closed.
-
----
-
-[← Crypto primitives](crypto.md) · [Documentation index](../README.md) · [Backends & capabilities →](backend.md)

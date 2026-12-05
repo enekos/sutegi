@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Hexagonal architecture](hexagonal.md) · [Documentation index](../README.md) · [Routing →](routing.md)
-
 # Listeners
 
 `App::listener` registers a long-running loop — a UDP ingest port, a raw TCP protocol, a discovery beacon — that runs on its own thread for the life of the server and shuts down with it. It is a **lifecycle seam, not a protocol**: sutegi does not frame your packets. `std::net` already gives you `UdpSocket` and `TcpListener`; what a hand-spawned thread cannot do is see shared state, drain gracefully, or show up where an agent can discover it. This closes those three gaps and nothing more.
@@ -72,7 +68,3 @@ A panicking listener **does not restart and does not take the server down**: the
 
 > [!TIP]
 > **Deep dive:** [the long-form guide](../LISTENERS.md), with every option and edge case.
-
----
-
-[← Hexagonal architecture](hexagonal.md) · [Documentation index](../README.md) · [Routing →](routing.md)

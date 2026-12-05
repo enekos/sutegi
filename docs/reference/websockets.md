@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Streaming & SSE](streaming.md) · [Documentation index](../README.md) · [PubSub →](pubsub.md)
-
 # WebSockets
 
 The `ws` feature adds `App::ws`. The HTTP side stays blocking thread-per-connection, but an upgraded socket **detaches** into a sharded kqueue/epoll reactor — no async runtime, no futures, just poller syscalls — so the worker thread is freed immediately and an idle connection costs ~340 bytes of user-space RSS and **zero threads**.
@@ -70,7 +66,3 @@ Measured on a dev laptop: 80,000 live sockets at 0.0% idle CPU, a broadcast enqu
 
 > [!TIP]
 > **Deep dive:** [the long-form guide](../REALTIME.md), with every option and edge case.
-
----
-
-[← Streaming & SSE](streaming.md) · [Documentation index](../README.md) · [PubSub →](pubsub.md)

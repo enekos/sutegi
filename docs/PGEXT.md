@@ -115,7 +115,7 @@ rolls back with the order. Each additional committed call is a new reservation.
 **List low stock.** The reporting function uses its caller's read permissions.
 It binds the threshold, orders by balance and SKU, and applies `LIMIT 50` in
 SQL before copying the rows into Rust. It returns `SETOF text`, so callers
-can join the SKUs against their own purchase orders. [Rust functions](../examples/pgext-inventory/src/lib.rs) · [Table and role setup](../examples/pgext-inventory/setup.sql) · [SQL assertions](../examples/pgext-inventory/test.sql)
+can join the SKUs against their own purchase orders. [Rust functions](https://github.com/enekos/sutegi/blob/master/examples/pgext-inventory/src/lib.rs) · [Table and role setup](https://github.com/enekos/sutegi/blob/master/examples/pgext-inventory/setup.sql) · [SQL assertions](https://github.com/enekos/sutegi/blob/master/examples/pgext-inventory/test.sql)
 
 ### Grant access to a definer function
 

@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Locks, isolation, bulk](concurrency.md) · [Documentation index](../README.md) · [JSON path queries →](json.md)
-
 # Advisory locks
 
 Named locks are the coordination primitive for “exactly one of us”: singleton jobs, janitors, leader election, a migration mutex. `try_lock` returns an RAII `LockGuard`; `with_lock` is the singleton-job shape, where `Ok(None)` means another pod ran it.
@@ -59,7 +55,3 @@ sequenceDiagram
 
 > [!TIP]
 > **Deep dive:** [the long-form guide](../LOCKS.md), with every option and edge case.
-
----
-
-[← Locks, isolation, bulk](concurrency.md) · [Documentation index](../README.md) · [JSON path queries →](json.md)

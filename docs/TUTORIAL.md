@@ -1,8 +1,4 @@
-<!-- Generated from landing/src/Landing.svelte. Run: cd landing && pnpm docs:export -->
-
 # Build your first app
-
-[Documentation index](README.md) · [Overview](OVERVIEW.md)
 
 Follow along and build a complete **Todo API** — routes, a database, validation, an agent interface, streaming and a production deploy — one step at a time.
 
@@ -362,7 +358,7 @@ Finally, `ontzi` (Basque: vessel / container) wraps Docker Compose: spin up N re
 
 ## Keep reading
 
-- [AGENTS.md → The complete agent-facing contract: discover, manifest, invoke, stream.](../AGENTS.md)
+- [AGENTS.md → The complete agent-facing contract: discover, manifest, invoke, stream.](https://github.com/enekos/sutegi/blob/master/AGENTS.md)
 - [Hexagonal guide → The dependency rule, layer responsibilities, layout, and testing strategy.](HEXAGONAL.md)
 - [Inside the server → The request lifecycle, panic isolation, keep-alive, and every tuning knob.](reference/internals.md)
 - [Backends & capabilities → Locks, isolation, JSON paths, search, live queries — and which ones your store actually has.](reference/backend.md)

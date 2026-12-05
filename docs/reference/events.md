@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Collections](collections.md) · [Documentation index](../README.md) · [Mail →](mail.md)
-
 # Event sourcing
 
 The `events` feature is an append-only event store over the `Backend` seam. You `append` events to a per-entity stream with an `Expected` version for optimistic concurrency (`Any`, `NoStream`, or `Version(n)`), and fold current state back on demand by implementing `Aggregate::apply`. Global log positions are gap-free.
@@ -69,7 +65,3 @@ sequenceDiagram
 *Load, decide, append with an expected version; projections advance their checkpoint in the same transaction as their read-model writes.*
 
 `Projections` are checkpointed consumers: the handler’s writes and its checkpoint bump commit in one transaction, giving exactly-once read models that you can `reset` and rebuild from the log. `append_tx` composes with a transaction you already own, and position-race retries back off quadratically so a thundering herd cannot exhaust one writer’s retries.
-
----
-
-[← Collections](collections.md) · [Documentation index](../README.md) · [Mail →](mail.md)

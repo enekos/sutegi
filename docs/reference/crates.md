@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Request lifecycle](internals.md) · [Documentation index](../README.md) · [Hexagonal architecture →](hexagonal.md)
-
 # The workspace map
 
 sutegi is one facade crate over twenty-odd small ones. You depend on `sutegi` and switch features on; the table is here so you know what you are reading when you open the source, and so an error message from `sutegi_orm` or `sutegi_pg` tells you where to look.
@@ -61,7 +57,3 @@ flowchart TD
 | `sutegi-hexagon` | `hexagon` | Ports & adapters primitives: `UseCase`, `AppError`, `respond`. |
 | `sutegi-repl` | `repl` | The tinker-style shell, in-process or over the wire. |
 | `sutegi-cli` | binary | The `sutegi` command: scaffold, introspect, repl. |
-
----
-
-[← Request lifecycle](internals.md) · [Documentation index](../README.md) · [Hexagonal architecture →](hexagonal.md)

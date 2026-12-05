@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Listeners](listeners.md) · [Documentation index](../README.md) · [Middleware, CORS & guards →](middleware.md)
-
 # Routing
 
 Register routes with `.get`, `.post`, `.put`, `.delete` — or `.route(method, …)` for anything else, including `PATCH`. Each takes a URL pattern, a short doc string — which shows up in `/__introspect`, so keep it meaningful — and a handler closure. Path parameters use `:name` and are read with `c.param("name")`; a trailing `*name` captures the rest of the path. Related routes can share a prefix and middleware via `.group`.
@@ -30,7 +26,3 @@ App::new("api")
 ```
 
 The router splits on segments after trimming leading and trailing slashes, so `/todos/1` and `/todos/1/` are the same route. Patterns are matched in registration order; a path that exists under another method answers `405` rather than `404`.
-
----
-
-[← Listeners](listeners.md) · [Documentation index](../README.md) · [Middleware, CORS & guards →](middleware.md)

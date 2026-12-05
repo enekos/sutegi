@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Responses & errors](responses.md) · [Documentation index](../README.md) · [Sessions & CSRF →](sessions.md)
-
 # Templates
 
 The `template` feature is a Blade-lite engine over `Json` contexts: `{{ escaped }}` and `{!! raw !!}` dot-path interpolation with `| upper`/`lower`/`trim`/`capitalize`/`url`/`length`/`join`/`json`/`default("…")` filters; `@if`/`@elseif`/`@else` and `@unless` over truthiness, comparisons and `!`/`&&`/`||` (`@if(count > 0 && plan == "pro")`); `@foreach` over arrays and objects, with an optional key (`items as key => item`) and a `loop` variable; `@forelse`/`@empty`; `@include` for partials; and layouts with `@extends`, `@section`, `@yield` and `@parent`. Missing keys render empty by default; `render_strict` turns a missing value or an unfilled `@yield` into an error instead — the mode for tests. `Templates::check` verifies at startup that every `@include` and `@extends` resolves.
@@ -35,7 +31,3 @@ let html = views.render("list", &Json::obj(vec![
 ```
 
 Templates compile once and render by reference into the context, so a large context is not copied. Errors are a `TemplateError` naming the template and line where the failure happened. It also powers the themed HTML in the [mail layer](mail.md).
-
----
-
-[← Responses & errors](responses.md) · [Documentation index](../README.md) · [Sessions & CSRF →](sessions.md)

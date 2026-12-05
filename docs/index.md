@@ -1,10 +1,20 @@
-<!-- Generated from landing/src/Landing.svelte. Run: cd landing && pnpm docs:export -->
+---
+title: Home
+nav_order: 1
+description: A batteries-included Rust web framework built from std up, with an AI agent as a first-class user.
+---
 
-# Batteries-included Rust — built from std up
-
-[Documentation index](README.md) · [Tutorial](TUTORIAL.md)
+# Batteries-included Rust, built from std up
+{: .fs-9 }
 
 Zero-dependency · Agent-native
+{: .fs-6 .fw-300 }
+
+[Build your first app](TUTORIAL.md){: .btn .btn-primary .fs-5 .mb-4 .mb-md-0 .mr-2 }
+[Read the reference](getting-started.md){: .btn .fs-5 .mb-4 .mb-md-0 .mr-2 }
+[GitHub](https://github.com/enekos/sutegi){: .btn .fs-5 .mb-4 .mb-md-0 }
+
+---
 
 **sutegi** (Basque: *forge*) is a batteries-included web framework with **zero third-party dependencies** — every layer hand-built on `std`. Handlers take one `&Ctx` and return anything; `.state()` shares a pooled DB, `.serve()` boots it. One **Backend** trait, two stores — SQLite single-node or Postgres multi-pod. A complete Todo app is ~60 lines, and an AI agent is a first-class user.
 
@@ -223,18 +233,12 @@ Follow the complete [Todo tutorial](TUTORIAL.md), from installation to deploymen
 
 ## Introspect a live app
 
-Run a sutegi app locally, then read its whole surface from here.
+Every sutegi app describes itself over plain JSON. Run one locally and read its whole surface:
 
-The [website](https://enekos.github.io/sutegi/#live) provides an interactive URL field (default: `http://localhost:8080`). It shows the app name and version, route/model/tool counts, and the first eight routes with their descriptions. Browser access requires CORS. The panel currently sends no authorization header; for guarded apps, use the authenticated terminal request from [The agent surface](reference/agents.md).
+```bash
+AUTH="Authorization: Bearer dev-token"
+curl -H "$AUTH" localhost:8080/__introspect   # name, version, routes, models, tools
+curl -H "$AUTH" localhost:8080/__tools        # the tool manifest an agent loads
+```
 
-## Light the forge.
-
-Zero dependencies, a tiny binary, and an agent-native surface — from std up.
-
-[Get started](OVERVIEW.md#quickstart) [Star on GitHub](https://github.com/enekos/sutegi)
-
-sutegi
-
-[GitHub](https://github.com/enekos/sutegi) [README](../README.md) [Examples](../examples)
-
-MIT · Built by [enekos](https://github.com/enekos)
+The [agent surface](reference/agents.md) covers the full contract, including streaming tools and the error shapes.

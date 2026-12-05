@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Backends & capabilities](backend.md) · [Documentation index](../README.md) · [Migrations →](migrations.md)
-
 # The query builder
 
 For anything beyond `all`/`find`, `Model::query()` returns a fluent, fully parameterized query builder. Run it through a backend to get JSON rows (`select`), typed values (`fetch`/`fetch_one`), a count, an existence check, or a `Page<T>` (`paginate_typed`). Values are always bound as parameters, and identifiers are validated against an allowlist — an AI tool argument cannot smuggle SQL into a column or sort slot.
@@ -63,7 +59,3 @@ flowchart TD
 ```
 
 *The builder only stores the request; Backend::select gates on capabilities, compiles for its dialect, adds row locks, then binds the parameters.*
-
----
-
-[← Backends & capabilities](backend.md) · [Documentation index](../README.md) · [Migrations →](migrations.md)

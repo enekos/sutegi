@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Security posture](security.md) · [Documentation index](../README.md) · [The query builder →](queries.md)
-
 # Backends & capabilities
 
 This is the key architectural story. The ORM is written against a `Backend` trait, not a concrete engine. `Db` (SQLite, the `sqlite` feature) is the single-node store — one embedded file, zero operations. `Pg` (Postgres, via a **pure-std wire driver**, the `postgres` feature) is the multi-pod store. Both implement `Backend`, so `Model` is written once and every call site is identical.
@@ -117,7 +113,3 @@ App::new("api")
 | `vector` | no | yes |
 
 A capability describes the *framework* surface, not the underlying C library: bundled SQLite ships JSON1, FTS5 and `RETURNING`, but a bit stays off until sutegi exposes the feature through the builder. Pick the backend for the deployment: SQLite for local dev, edge, and single-node; Postgres when you scale to many pods or need cluster-wide coordination.
-
----
-
-[← Security posture](security.md) · [Documentation index](../README.md) · [The query builder →](queries.md)

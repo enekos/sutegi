@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← The key/value store](kv.md) · [Documentation index](../README.md) · [Relations →](relations.md)
-
 # Models
 
 Deriving `Model` on a plain struct makes it the single source of truth for a table: schema, migrations, typed reads, JSON serialization, and `save()` all come from it. Bools round-trip as real bools and `Option<T>` becomes a nullable column.
@@ -69,7 +65,3 @@ The `#[model(…)]` attributes are the mapping controls, and everything except `
 - `skip` — not persisted, not serialized, default-initialised on load.
 
 The derive also generates `from_input()` — a lenient hydrate from a partial client payload, which is what tool closures use on already-validated args — and `to_json()`. Both macros run at build time, so syn/quote never reach your binary; turn them off with `default-features = false` and hand-write the `Model` impl if you prefer.
-
----
-
-[← The key/value store](kv.md) · [Documentation index](../README.md) · [Relations →](relations.md)

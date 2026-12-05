@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Static files](static.md) · [Documentation index](../README.md) · [The CLI →](cli.md)
-
 # Logging
 
 `sutegi::log` is the log every sutegi crate writes through, and the one your app should use too. One event is one line on stderr: JSON when stderr is not a terminal, aligned text when it is. Stdout stays for command output. `key = value` keeps numbers and booleans typed in the JSON; `key = %value` formats anything `Display`. A field whose name ends in `password`, `secret`, `token`, `cookie`, `api_key` and the like is written as `[redacted]`, wherever it came from.
@@ -29,7 +25,3 @@ let (result, records) = log::capture(|| svc(request));
 
 > [!TIP]
 > **Deep dive:** [the long-form guide](../LOGGING.md), with every option and edge case.
-
----
-
-[← Static files](static.md) · [Documentation index](../README.md) · [The CLI →](cli.md)
