@@ -5,7 +5,7 @@
 //! {{ user.name }}          HTML-escaped interpolation (dot paths; items.0 indexes)
 //! {!! body_html !!}        raw interpolation (trusted content only)
 //! {{ name | upper }}       filters: upper · lower · trim · capitalize · url ·
-//!                          length · join(", ") · json · default("…")
+//!                          safe_url · length · join(", ") · json · default("…")
 //! {{- x -}}                trims whitespace around the interpolation
 //! {{-- note --}}           comment, never rendered
 //! @if(cond) … @elseif(cond) … @else … @endif
@@ -25,6 +25,16 @@
 //! @yield(name, "default")  the layout's slot; the default is optional
 //! @@ and @{{               escape to a literal `@` / `{{`
 //! ```
+//!
+//! `{{ }}` escaping knows one context beyond HTML text: an interpolation
+//! that starts a URL attribute value (`href`, `src`, `action`, `formaction`,
+//! `poster`, `cite`, `background`, `ping`, `manifest`) is scheme-checked
+//! first, so `<a href="{{ url }}">` renders `about:invalid` for
+//! `javascript:` and `data:` URLs — see [`sanitize_url`]. Elsewhere, pipe
+//! through `safe_url` yourself. `json` output is safe inside `<script>`
+//! (`<`, `>`, `&`, `'`, U+2028/2029 become `\uXXXX`). One render is
+//! bounded in nodes visited and bytes produced, so include or section
+//! fan-out cannot run away.
 //!
 //! Missing values render as empty (Blade-forgiving); truthiness is JSON-ish:
 //! `null`, `false`, `0`, `""`, and `[]` are false, everything else true.
@@ -54,6 +64,7 @@ mod lex;
 mod parse;
 mod render;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use sutegi_json::Json;
 
@@ -237,6 +248,52 @@ impl Templates {
         let mut out = String::new();
         Render::new(ctx, Some(self), strict).view(t, Some(name), 0, &mut out)?;
         Ok(out)
+    }
+}
+
+/// What a scheme-checked URL becomes when its scheme is not allowed.
+pub const INVALID_URL: &str = "about:invalid";
+
+/// Is `url` safe to put in a link or resource attribute: relative (no
+/// scheme), or `http`, `https`, `mailto` or `tel`? Parsed the way browsers
+/// do — leading spaces and controls are skipped and tabs and newlines
+/// ignored, so `" java\tscript:"` is still `javascript:`. Any `:` before the
+/// first `/`, `?` or `#` counts as a scheme separator.
+pub fn is_safe_url(url: &str) -> bool {
+    const ALLOWED: [&str; 4] = ["http", "https", "mailto", "tel"];
+    const LONGEST: usize = 6;
+    let mut scheme = [0u8; LONGEST];
+    let mut len = 0usize;
+    for c in url.trim_start_matches(|c: char| c <= ' ').chars() {
+        match c {
+            '\t' | '\n' | '\r' => {}
+            ':' => {
+                let scheme = scheme.get(..len).unwrap_or_default();
+                return len <= LONGEST
+                    && ALLOWED
+                        .iter()
+                        .any(|a| a.as_bytes().eq_ignore_ascii_case(scheme));
+            }
+            '/' | '?' | '#' => return true,
+            c => {
+                if let Some(slot) = scheme.get_mut(len) {
+                    *slot = u8::try_from(c).unwrap_or(0);
+                }
+                len = len.saturating_add(1);
+            }
+        }
+    }
+    true
+}
+
+/// `url` itself when [`is_safe_url`], otherwise [`INVALID_URL`]. Applied
+/// automatically to `{{ }}` at the start of a URL attribute value, and by
+/// the `safe_url` filter.
+pub fn sanitize_url(url: &str) -> Cow<'_, str> {
+    if is_safe_url(url) {
+        Cow::Borrowed(url)
+    } else {
+        Cow::Borrowed(INVALID_URL)
     }
 }
 

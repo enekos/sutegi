@@ -19,8 +19,12 @@ pub(crate) enum Filter {
     Length,
     /// Array items displayed and joined by the separator (`", "` by default).
     Join(String),
-    /// The value serialized as JSON.
+    /// The value serialized as JSON, safe inside `<script>`: see
+    /// [`script_safe_json`].
     Json,
+    /// The value as a URL, or `about:invalid` when its scheme is not
+    /// allowed — see [`crate::sanitize_url`].
+    SafeUrl,
     /// Replaces a missing or `null` value.
     Default(Json),
 }
@@ -102,6 +106,7 @@ fn parse_filter(s: &str) -> Result<Filter, String> {
         "url" => Filter::Url,
         "length" => Filter::Length,
         "json" => Filter::Json,
+        "safe_url" => Filter::SafeUrl,
         other => return Err(format!("unknown filter: {other}")),
     };
     if arg.is_some() {
@@ -144,7 +149,10 @@ pub(crate) fn apply<'a>(value: Option<Cow<'a, Json>>, filters: &[Filter]) -> Cow
                 }
                 _ => v,
             },
-            Filter::Json => Cow::Owned(Json::Str(v.to_string())),
+            Filter::Json => Cow::Owned(Json::Str(script_safe_json(&v))),
+            Filter::SafeUrl => {
+                Cow::Owned(Json::Str(crate::sanitize_url(&display(&v)).into_owned()))
+            }
         };
     }
     v
@@ -158,6 +166,26 @@ pub(crate) fn display(v: &Json) -> Cow<'_, str> {
         Json::Str(s) => Cow::Borrowed(s),
         other => Cow::Owned(other.to_string()),
     }
+}
+
+/// JSON text that cannot end a `<script>` element, open an HTML comment or
+/// entity, close a single-quoted attribute, or break a JavaScript string
+/// (U+2028/U+2029 were line terminators before ES2019). These characters only
+/// occur inside JSON strings, where the `\uXXXX` form means the same thing,
+/// so the output is still the same JSON value.
+fn script_safe_json(v: &Json) -> String {
+    let json = v.to_string();
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        match c {
+            '<' | '>' | '&' | '\'' | '\u{2028}' | '\u{2029}' => {
+                // Writing to a String cannot fail.
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn capitalize(s: &str) -> String {

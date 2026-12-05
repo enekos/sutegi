@@ -11,11 +11,19 @@ use crate::error::TemplateError;
 use crate::expr::{Expr, Operand, compare, is_truthy};
 use crate::filter::{Filter, apply, display};
 use crate::parse::Node;
-use crate::{Template, Templates, html_escape_into};
+use crate::{Template, Templates, html_escape_into, sanitize_url};
 
 /// Maximum nesting of `@include`, `@extends` and `@yield`. Stops include and
 /// layout cycles, and a section that yields itself.
 const MAX_INCLUDE_DEPTH: usize = 32;
+
+/// Total nodes one render may visit. Depth caps alone do not bound work: a
+/// partial that includes the next one twice, or a section that yields
+/// another twice, doubles per level — 2^31 renders within the depth cap.
+const MAX_RENDER_STEPS: usize = 1 << 22;
+
+/// Total output one render may produce (32 MiB).
+const MAX_OUTPUT_BYTES: usize = 32 << 20;
 
 static NULL: Json = Json::Null;
 
@@ -49,6 +57,8 @@ pub(crate) struct Render<'a> {
     frames: Vec<Frame<'a>>,
     /// The sections being rendered, innermost last, as (name, chain index).
     current: Vec<(&'a str, usize)>,
+    /// Nodes visited so far, against [`MAX_RENDER_STEPS`].
+    steps: usize,
 }
 
 fn named(e: TemplateError, name: Option<&str>) -> TemplateError {
@@ -67,6 +77,7 @@ impl<'a> Render<'a> {
             scopes: Vec::new(),
             frames: Vec::new(),
             current: Vec::new(),
+            steps: 0,
         }
     }
 
@@ -135,12 +146,34 @@ impl<'a> Render<'a> {
         depth: usize,
         out: &mut String,
     ) -> Result<(), TemplateError> {
+        self.steps += 1;
+        if self.steps > MAX_RENDER_STEPS {
+            return Err(TemplateError::new(format!(
+                "render budget exceeded: more than {MAX_RENDER_STEPS} nodes"
+            )));
+        }
+        self.node_inner(node, depth, out)?;
+        if out.len() > MAX_OUTPUT_BYTES {
+            return Err(TemplateError::new(format!(
+                "render budget exceeded: output over {MAX_OUTPUT_BYTES} bytes"
+            )));
+        }
+        Ok(())
+    }
+
+    fn node_inner(
+        &mut self,
+        node: &'a Node,
+        depth: usize,
+        out: &mut String,
+    ) -> Result<(), TemplateError> {
         match node {
             Node::Text(t) => out.push_str(t),
             Node::Interp {
                 path,
                 filters,
                 raw,
+                url,
                 line,
             } => {
                 let value = self.lookup(path);
@@ -158,6 +191,8 @@ impl<'a> Render<'a> {
                 let s = display(&value);
                 if *raw {
                     out.push_str(&s);
+                } else if *url {
+                    html_escape_into(out, &sanitize_url(&s));
                 } else {
                     html_escape_into(out, &s);
                 }
