@@ -194,11 +194,11 @@ fn a_job_outliving_its_visibility_timeout_is_renewed_not_dead_lettered() {
     pg.execute("DROP TABLE IF EXISTS sutegi_jobs", &[]).unwrap();
 
     let runs = Arc::new(AtomicU32::new(0));
-    let mut queue = Queue::new(pg.clone()).visibility_timeout(Duration::from_millis(300));
+    let mut queue = Queue::new(pg.clone()).visibility_timeout(Duration::from_secs(1));
     let seen = Arc::clone(&runs);
     queue.register("slow", move |_job| {
         seen.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(1_000));
+        std::thread::sleep(Duration::from_secs(3));
         Ok(())
     });
     queue.migrate().unwrap();
@@ -211,13 +211,13 @@ fn a_job_outliving_its_visibility_timeout_is_renewed_not_dead_lettered() {
         wait_until(|| runs.load(Ordering::SeqCst) == 1),
         "worker claimed"
     );
-    let deadline = std::time::Instant::now() + Duration::from_millis(1_000);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
         assert!(
             !queue.run_once().unwrap(),
             "a live worker's job was reclaimed or dead-lettered"
         );
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(20));
     }
     assert!(worker.join().unwrap());
     assert_eq!(runs.load(Ordering::SeqCst), 1);

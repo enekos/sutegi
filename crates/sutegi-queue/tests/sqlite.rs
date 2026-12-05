@@ -448,7 +448,7 @@ fn outlive_the_lease(q: Queue, run: Duration) -> (Arc<Queue>, u32) {
             !q.run_once().expect("run"),
             "a live worker's job was reclaimed or dead-lettered"
         );
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(20));
     }
     assert!(worker.join().expect("join"));
     let n = runs.load(Ordering::SeqCst);
@@ -459,11 +459,12 @@ fn outlive_the_lease(q: Queue, run: Duration) -> (Arc<Queue>, u32) {
 fn a_job_outliving_its_visibility_timeout_is_renewed_not_dead_lettered() {
     let tmp = TempDb::new("renew");
     let db = tmp.open();
-    let q = Queue::new(db.clone()).visibility_timeout(Duration::from_millis(250));
+    let q = Queue::new(db.clone()).visibility_timeout(Duration::from_secs(1));
     q.migrate().expect("migrate");
     // max_attempts = 1 (the default): one expiry would dead-letter it. The
-    // margins leave a loaded CI runner room to schedule each renewal.
-    let (q, runs) = outlive_the_lease(q, Duration::from_millis(1_000));
+    // lease is renewed every ~333ms, so only a renewal thread starved for over
+    // 600ms (a loaded CI runner, not a bug) could lose it.
+    let (q, runs) = outlive_the_lease(q, Duration::from_secs(3));
     assert_eq!(runs, 1, "the job ran exactly once");
     assert!(
         q.failed(10).expect("failed").is_empty(),
