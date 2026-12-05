@@ -381,7 +381,16 @@ impl Socket {
 
     /// End this membership from the server side: the member gets an
     /// `stg:close`, the leave callback runs with [`LeaveReason::Kicked`].
+    /// A no-op on a stale socket — one whose membership already ended or was
+    /// replaced by a rejoin — so it can never end the newer membership.
     pub fn kick(&self, reason: &str) {
+        let Some(join) = self
+            .hub
+            .inner
+            .detach(&self.conn, &self.topic, Some(&self.live))
+        else {
+            return;
+        };
         self.conn.send_text(&protocol::serialize(
             &self.topic,
             EV_CLOSE,
@@ -391,7 +400,7 @@ impl Socket {
         ));
         self.hub
             .inner
-            .teardown(&self.conn, &self.topic, LeaveReason::Kicked);
+            .finish_teardown(&self.conn, &self.topic, join, LeaveReason::Kicked);
     }
 }
 
@@ -789,17 +798,35 @@ impl HubInner {
 
     /// Remove one membership (if present) and run the leave callback.
     pub(crate) fn teardown(&self, conn: &Conn, topic: &str, reason: LeaveReason) {
-        let removed = {
-            let mut conns = self.conns.lock().unwrap();
-            let removed = conns
-                .get_mut(&conn.id())
-                .and_then(|e| e.joins.remove(topic));
-            if let Some(join) = &removed {
-                join.live.store(false, std::sync::atomic::Ordering::Release);
-            }
-            removed
-        };
-        let Some(join) = removed else { return };
+        if let Some(join) = self.detach(conn, topic, None) {
+            self.finish_teardown(conn, topic, join, reason);
+        }
+    }
+
+    /// Take the membership out of the connection's map and retire it. With
+    /// `generation`, only that exact membership (its `live` flag identifies
+    /// the join instance) is taken — a stale handle can't end a rejoin.
+    fn detach(
+        &self,
+        conn: &Conn,
+        topic: &str,
+        generation: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Option<JoinEntry> {
+        let mut conns = self.conns.lock().unwrap();
+        let joins = &mut conns.get_mut(&conn.id())?.joins;
+        if let Some(live) = generation
+            && !joins.get(topic).is_some_and(|j| Arc::ptr_eq(&j.live, live))
+        {
+            return None;
+        }
+        let join = joins.remove(topic)?;
+        join.live.store(false, std::sync::atomic::Ordering::Release);
+        Some(join)
+    }
+
+    /// Unsubscribe, untrack and run the leave callback for a detached
+    /// membership.
+    fn finish_teardown(&self, conn: &Conn, topic: &str, join: JoinEntry, reason: LeaveReason) {
         self.forget_member(conn.id(), topic);
         #[cfg(feature = "presence")]
         crate::presence::untrack_on_teardown(self, conn.id(), topic);
@@ -993,4 +1020,143 @@ fn unique_id() -> String {
         out.push_str(&format!("{b:02x}"));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+    use sutegi_ws::{Handlers, WsConfig, WsRuntime};
+
+    /// A live transport connection the test drives by calling the hub's
+    /// endpoint hooks directly. The client socket is kept so the server side
+    /// stays open.
+    struct Live {
+        _rt: Arc<WsRuntime>,
+        _client: TcpStream,
+        conn: Conn,
+    }
+
+    fn live_conn() -> Live {
+        let rt = WsRuntime::start(WsConfig {
+            shards: 1,
+            raise_nofile: false,
+            ..WsConfig::default()
+        })
+        .unwrap();
+        let slot: Arc<Mutex<Option<Conn>>> = Arc::new(Mutex::new(None));
+        let captured = Arc::clone(&slot);
+        let handlers = Handlers {
+            on_open: Some(Arc::new(move |c: &Conn, _r: &Request| {
+                *captured.lock().unwrap() = Some(c.clone());
+            })),
+            ..Handlers::default()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        rt.adopt(
+            server,
+            Vec::new(),
+            Arc::new(handlers),
+            placeholder_request(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(conn) = slot.lock().unwrap().clone() {
+                return Live {
+                    _rt: rt,
+                    _client: client,
+                    conn,
+                };
+            }
+            assert!(Instant::now() < deadline, "connection never opened");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn text(topic: &str, event: &str) -> Msg {
+        Msg::Text(protocol::serialize(
+            topic,
+            event,
+            Some("1"),
+            None,
+            &Json::Null,
+        ))
+    }
+
+    /// Joins and `grab` events both record the socket they were handed.
+    fn capturing_hub(sockets: &Arc<Mutex<Vec<Socket>>>) -> ChannelHub {
+        let on_join = Arc::clone(sockets);
+        let on_grab = Arc::clone(sockets);
+        Channels::new()
+            .channel(
+                Channel::new("room:*")
+                    .on_join(move |socket, _payload| {
+                        on_join.lock().unwrap().push(socket.clone());
+                        Ok(Json::Null)
+                    })
+                    .on("grab", move |socket, _payload| {
+                        on_grab.lock().unwrap().push(socket.clone());
+                        Reply::None
+                    }),
+            )
+            .build()
+    }
+
+    #[test]
+    fn oversized_topic_never_becomes_a_membership() {
+        let sockets = Arc::new(Mutex::new(Vec::new()));
+        let hub = capturing_hub(&sockets);
+        let live = live_conn();
+        hub.on_open(&live.conn, &placeholder_request());
+        let topic = format!("room:{}", "x".repeat(64 * 1024));
+        hub.on_message(&live.conn, text(&topic, EV_JOIN));
+        assert_eq!(hub.local_members(&topic), 0);
+        assert!(
+            sockets.lock().unwrap().is_empty(),
+            "join callback never ran"
+        );
+    }
+
+    #[test]
+    fn stale_socket_kick_leaves_the_current_membership_alone() {
+        let sockets = Arc::new(Mutex::new(Vec::new()));
+        let hub = capturing_hub(&sockets);
+        let live = live_conn();
+        hub.on_open(&live.conn, &placeholder_request());
+        hub.on_message(&live.conn, text("room:1", EV_JOIN));
+        hub.on_message(&live.conn, text("room:1", EV_JOIN));
+        let (stale, current) = {
+            let s = sockets.lock().unwrap();
+            assert_eq!(s.len(), 2);
+            (s[0].clone(), s[1].clone())
+        };
+        assert!(!stale.is_current());
+        stale.kick("stale");
+        assert_eq!(hub.local_members("room:1"), 1);
+        assert!(current.is_current());
+        current.kick("bye");
+        assert_eq!(hub.local_members("room:1"), 0);
+        assert!(!current.is_current());
+    }
+
+    #[cfg(feature = "presence")]
+    #[test]
+    fn tracking_from_a_stale_socket_does_not_leak_presence() {
+        use crate::Presence;
+        let sockets = Arc::new(Mutex::new(Vec::new()));
+        let hub = capturing_hub(&sockets);
+        let live = live_conn();
+        hub.on_open(&live.conn, &placeholder_request());
+        hub.on_message(&live.conn, text("room:1", EV_JOIN));
+        hub.on_message(&live.conn, text("room:1", "grab"));
+        hub.on_message(&live.conn, text("room:1", EV_LEAVE));
+        let stale = sockets.lock().unwrap()[1].clone();
+        assert!(!stale.is_current());
+        Presence::track(&stale, "ghost", Json::Null);
+        assert_eq!(Presence::list(&hub, "room:1"), Json::obj(vec![]));
+    }
 }

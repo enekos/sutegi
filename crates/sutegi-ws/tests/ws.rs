@@ -827,3 +827,56 @@ fn draining_preserves_existing_socket_until_deadline_then_cleans_up() {
     });
     assert_eq!(rt.lifecycle().phase(), sutegi_http::Phase::Stopped);
 }
+
+#[test]
+fn pings_are_not_answered_once_the_server_is_closing() {
+    let handlers = Handlers {
+        on_open: Some(Arc::new(|conn: &Conn, _req: &Request| {
+            conn.close(1000, "bye")
+        })),
+        ..Handlers::default()
+    };
+    let (_rt, mut client) = connect_pair(handlers, test_config());
+    let (op, _) = read_frame(&mut client);
+    assert_eq!(op, 0x8);
+    // RFC 6455 §5.5.1: after sending a Close the endpoint sends no more data.
+    client.write_all(&client_frame(0x9, b"late", true)).unwrap();
+    client
+        .write_all(&client_frame(0x8, &1000u16.to_be_bytes(), true))
+        .unwrap();
+    let mut rest = Vec::new();
+    let _ = client.read_to_end(&mut rest);
+    assert!(rest.is_empty(), "server wrote {rest:?} after its close");
+}
+
+#[test]
+fn message_over_max_message_closes_with_1009_even_unfragmented() {
+    for fin in [true, false] {
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let handlers = Handlers {
+            on_message: Some(Arc::new({
+                let delivered = Arc::clone(&delivered);
+                move |_c: &Conn, _m: Msg| {
+                    delivered.fetch_add(1, Ordering::SeqCst);
+                }
+            })),
+            ..Handlers::default()
+        };
+        let cfg = WsConfig {
+            max_frame: 4096,
+            max_message: 1024,
+            ..test_config()
+        };
+        let (_rt, mut client) = connect_pair(handlers, cfg);
+        client
+            .write_all(&client_frame(0x2, &vec![7u8; 2000], fin))
+            .unwrap();
+        client
+            .write_all(&client_frame(0x9, b"after", true))
+            .unwrap();
+        let (op, payload) = read_frame(&mut client);
+        assert_eq!(op, 0x8, "fin={fin}");
+        assert_eq!(&payload[..2], &1009u16.to_be_bytes());
+        assert_eq!(delivered.load(Ordering::SeqCst), 0);
+    }
+}

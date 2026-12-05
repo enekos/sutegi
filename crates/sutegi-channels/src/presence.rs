@@ -98,7 +98,9 @@ impl Presence {
     /// Track this membership under `key` (typically a user id) with `meta`
     /// (anything the UI needs: nick, avatar, device). Replaces this
     /// membership's previous track, if any. The tracked member is pushed
-    /// the full [`EV_STATE`]; the topic gets an [`EV_DIFF`].
+    /// the full [`EV_STATE`]; the topic gets an [`EV_DIFF`]. A no-op on a
+    /// stale socket (left, kicked, disconnected or replaced by a rejoin):
+    /// nothing would ever untrack it.
     pub fn track(socket: &Socket, key: &str, meta: Json) {
         // Inside on_join the member is not admitted yet; defer so the
         // presence_state push lands after the join reply and the join diff
@@ -114,6 +116,12 @@ impl Presence {
 
         let (replaced, first_local) = {
             let mut topics = inner.presence.topics.lock().unwrap();
+            // Checked under the presence lock: teardown retires the
+            // membership before it untracks (which needs this lock), so
+            // either we see it retired, or its untrack runs after our insert.
+            if !socket.is_current() {
+                return;
+            }
             let entry = topics.entry(topic.clone()).or_default();
             let first = entry.local.is_empty() && entry.sub_id == 0;
             if first {
@@ -139,9 +147,13 @@ impl Presence {
     }
 
     /// Stop tracking this membership (its key's meta leaves the state).
-    /// Called automatically on leave, rejoin, and disconnect.
+    /// Called automatically on leave, rejoin, and disconnect; a no-op on a
+    /// stale socket, whose track (if any) teardown already removed — so it
+    /// can't untrack a newer membership of the same connection.
     pub fn untrack(socket: &Socket) {
-        untrack_on_teardown(socket.hub_inner(), socket.id(), socket.topic());
+        if socket.is_current() {
+            untrack_on_teardown(socket.hub_inner(), socket.id(), socket.topic());
+        }
     }
 
     /// The merged presence view of `topic`: `{key: {"metas": [meta, ...]}}`,

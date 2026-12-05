@@ -44,7 +44,11 @@ let n = counter.ask(Msg::Get, Duration::from_secs(1))?;    // call
   final; supervised, it's a restart signal.
 - **Lifecycle hooks**: `started()` on every (re)start, `stopped(&reason)` on
   every exit — including after crashes.
-- `stop()` is queued *behind* pending messages, so the mailbox drains first.
+- `stop()` never blocks — safe from inside the actor's own `handle`, even
+  with a full mailbox. Already-queued messages drain first (at most one
+  mailbox-worth), then the actor exits.
+- An unsupervised actor registered with `ActorOpts::registry` leaves the
+  registry when it exits.
 
 ## Supervision trees
 
@@ -58,7 +62,8 @@ let sup = Supervisor::new("pipeline")
             .restart(Restart::Transient)
             .backoff(Duration::from_millis(250)),
     )
-    .start();
+    .start()
+    .expect("every child started");
 ```
 
 - **Restart policies** (`Restart`): `Permanent` (always), `Transient` (only
@@ -76,6 +81,10 @@ let sup = Supervisor::new("pipeline")
   supervisor loop (deliberately simple).
 - `SupervisorHandle::child_ref::<M>(name)` — the `whereis` analog. Re-fetch
   after a crash: an old ref still points at the dead generation's queue.
+- **Panicking factories are crashes.** A factory that panics on a restart
+  counts toward intensity like any other crash. One that panics on the first
+  start makes `Supervisor::start()` return `Err(StartError)` (children
+  already started are stopped again) — the OTP `init` failure.
 - `Supervisor::start()` returns only after every child's first generation is
   up, so `child_ref` works immediately.
 
@@ -110,7 +119,7 @@ Every actor can register into a clone-cheap `Registry` — supervised children
 do so automatically:
 
 ```rust
-let sup = Supervisor::new("pipeline").child(/* … */).start();
+let sup = Supervisor::new("pipeline").child(/* … */).start()?;
 let registry = sup.registry();
 
 App::new("myapp")

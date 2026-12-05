@@ -113,9 +113,16 @@ mod imp {
             }
         }
 
-        /// Deregistration happens implicitly when the fd is closed; kqueue
-        /// drops its filters with the last close of the file.
-        pub fn del(&self, _fd: BorrowedFd<'_>) -> io::Result<()> {
+        /// Drop both filters for `fd`. kqueue would also drop them when this
+        /// descriptor closes; deleting explicitly keeps `del` meaning the
+        /// same thing on every platform. An absent filter is not an error.
+        pub fn del(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
+            for filter in [libc::EVFILT_READ, libc::EVFILT_WRITE] {
+                match self.change(fd, filter, libc::EV_DELETE, 0) {
+                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+                    r => r?,
+                }
+            }
             Ok(())
         }
 
@@ -204,9 +211,21 @@ mod imp {
             self.ctl(libc::EPOLL_CTL_MOD, fd, token, want)
         }
 
-        /// Deregistration happens implicitly when the fd is closed (epoll
-        /// removes an fd with the last close of the file description).
-        pub fn del(&self, _fd: BorrowedFd<'_>) -> io::Result<()> {
+        /// Deregister `fd`. Required before close: epoll keys interest on
+        /// the open file description, so a `dup` held elsewhere (the HTTP
+        /// worker's read clone) would keep the registration — and its token
+        /// — alive after this descriptor closes.
+        pub fn del(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
+            // SAFETY: both descriptors are live for the call; EPOLL_CTL_DEL
+            // ignores the event argument, so null is valid (Linux >= 2.6.9).
+            cvt(unsafe {
+                libc::epoll_ctl(
+                    self.fd.as_raw_fd(),
+                    libc::EPOLL_CTL_DEL,
+                    fd.as_raw_fd(),
+                    std::ptr::null_mut(),
+                )
+            })?;
             Ok(())
         }
 
@@ -439,6 +458,29 @@ mod tests {
         poller.set_write(server.as_fd(), 3, false).unwrap();
         poller.wait(&mut events, Duration::from_millis(10)).unwrap();
         assert!(events.iter().all(|e| !(e.token == 3 && e.writable)));
+    }
+
+    #[test]
+    fn del_stops_events_even_while_a_dup_keeps_the_socket_open() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let dup = server.try_clone().unwrap();
+
+        let poller = Poller::new().unwrap();
+        poller.add(server.as_fd(), 9, true).unwrap();
+        poller.del(server.as_fd()).unwrap();
+        drop(server);
+
+        client.write_all(b"after del").unwrap();
+        let mut events = Vec::new();
+        poller.wait(&mut events, Duration::from_millis(50)).unwrap();
+        assert!(
+            events.iter().all(|e| e.token != 9),
+            "deregistered fd still fires: {events:?}"
+        );
+        drop(dup);
     }
 
     #[test]
