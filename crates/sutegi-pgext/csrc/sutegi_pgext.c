@@ -620,7 +620,8 @@ sx_stack_too_deep(void)
 }
 
 /*
- * Rust's global allocator calls this when malloc fails. Rust would abort the
+ * Rust's global allocator calls this when malloc fails on the thread that
+ * ran _PG_init (the backend's own; other threads abort). Rust would abort the
  * process, and PostgreSQL treats a backend killed by a signal as a crash: it
  * resets every session and replays WAL. Raising FATAL instead ends only this
  * session, through the normal exit path (transaction aborted, locks

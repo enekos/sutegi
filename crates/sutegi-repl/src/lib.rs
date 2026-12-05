@@ -27,8 +27,16 @@
 //! LLM does — so `sutegi repl <addr>` works against any sutegi app:
 //!
 //! ```no_run
-//! sutegi_repl::Repl::connect("127.0.0.1:8080").run().unwrap();
+//! sutegi_repl::Repl::connect("127.0.0.1:8080")?
+//!     .bearer("s3cr3t-ops-token")? // when the app guards its surface
+//!     .run()
+//!     .map_err(|e| e.to_string())?;
+//! # Ok::<(), String>(())
 //! ```
+//!
+//! Every remote response is bounded ([`max_response`](Repl::max_response),
+//! 64 MiB by default): a peer that never stops sending is cut off with an
+//! error, not buffered until the process runs out of memory.
 //!
 //! Line editing is deliberately plain `stdin` (zero deps, works everywhere);
 //! wrap with `rlwrap` if you want history and arrow keys.
@@ -48,8 +56,18 @@ enum Surface {
     /// The app's request closure, no socket — `App::service()`.
     InProcess(Service),
     /// A running server, spoken to over one-shot HTTP/1.1 connections.
-    Remote { host: String, port: u16 },
+    Remote {
+        host: String,
+        port: u16,
+        /// Sent as `Authorization: Bearer …`; validated header-safe.
+        bearer: Option<String>,
+        /// Cap on the bytes read back for one response, head included.
+        max_response: u64,
+    },
 }
+
+/// Default cap on one remote response (64 MiB).
+pub const DEFAULT_MAX_RESPONSE: u64 = 64 * 1024 * 1024;
 
 /// The REPL: a [`Surface`] to send requests through, plus an optional data
 /// backend for the `sql`/`q`/`kv`/… commands.
@@ -76,13 +94,50 @@ impl Repl {
     /// Attach to a running sutegi app at `addr` (`host:port`, an optional
     /// `http://` prefix is tolerated). Everything the remote REPL does goes
     /// through the app's public HTTP surface.
-    pub fn connect(addr: &str) -> Repl {
-        let (host, port) = parse_addr(addr);
-        Repl {
-            surface: Surface::Remote { host, port },
+    ///
+    /// Errors on an address it cannot honour — `https://` (there is no TLS
+    /// client here), another scheme, or a malformed port — rather than
+    /// guessing.
+    pub fn connect(addr: &str) -> Result<Repl, String> {
+        let (host, port) = parse_addr(addr)?;
+        Ok(Repl {
+            surface: Surface::Remote {
+                host,
+                port,
+                bearer: None,
+                max_response: DEFAULT_MAX_RESPONSE,
+            },
             #[cfg(feature = "orm")]
             db: None,
+        })
+    }
+
+    /// Send `Authorization: Bearer <token>` with every remote request — for
+    /// apps whose ops surface or tools sit behind a token. Refuses a token
+    /// that could break out of the header, and an in-process REPL (which has
+    /// no wire to send it on).
+    pub fn bearer(mut self, token: &str) -> Result<Repl, String> {
+        let token = token.trim();
+        if token.is_empty() || token.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("bearer token is empty or contains control characters".to_string());
         }
+        match &mut self.surface {
+            Surface::Remote { bearer, .. } => *bearer = Some(token.to_string()),
+            Surface::InProcess(_) => {
+                return Err("a bearer token only applies to a connected REPL".to_string());
+            }
+        }
+        Ok(self)
+    }
+
+    /// Cap the bytes read back for one remote response, headers included
+    /// (default [`DEFAULT_MAX_RESPONSE`]). Past it the request fails — a long
+    /// stream is cut off rather than buffered without bound.
+    pub fn max_response(mut self, bytes: u64) -> Repl {
+        if let Surface::Remote { max_response, .. } = &mut self.surface {
+            *max_response = bytes;
+        }
+        self
     }
 
     /// Attach a data backend (usually the same handle the app holds in
@@ -291,30 +346,41 @@ impl Repl {
                     }
                 }
             }
-            Surface::Remote { host, port } => {
-                match self.remote(host, *port, method, target, body, out) {
-                    Ok(()) => Ok(()),
-                    Err(e) => writeln!(
-                        out,
-                        "request failed: {e} (is the app running at {host}:{port}?)"
-                    ),
-                }
-            }
+            Surface::Remote { host, port, .. } => match self.remote(method, target, body, out) {
+                Ok(()) => Ok(()),
+                Err(e) => writeln!(
+                    out,
+                    "request failed: {e} (is the app running at {host}:{port}?)"
+                ),
+            },
         }
     }
 
     /// One `Connection: close` HTTP/1.1 exchange, reading the body
-    /// incrementally so close-framed SSE streams print frame by frame.
+    /// incrementally so close-framed SSE streams print frame by frame, and
+    /// never reading more than the response cap.
     fn remote(
         &self,
-        host: &str,
-        port: u16,
         method: Method,
         target: &str,
         body: Option<&str>,
         out: &mut dyn Write,
     ) -> io::Result<()> {
-        let mut stream = TcpStream::connect((host, port))?;
+        let Surface::Remote {
+            host,
+            port,
+            bearer,
+            max_response,
+        } = &self.surface
+        else {
+            return Err(io::Error::other("not a connected REPL"));
+        };
+        if target.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(io::Error::other(
+                "request target contains whitespace or control characters",
+            ));
+        }
+        let stream = TcpStream::connect((host.as_str(), *port))?;
         let body = body.unwrap_or("");
         let mut req = format!(
             "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\n",
@@ -322,13 +388,19 @@ impl Repl {
             target,
             host
         );
+        if let Some(token) = bearer {
+            req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
         if !body.is_empty() {
             req.push_str("Content-Type: application/json\r\n");
             req.push_str(&format!("Content-Length: {}\r\n", body.len()));
         }
         req.push_str("\r\n");
         req.push_str(body);
-        stream.write_all(req.as_bytes())?;
+        (&stream).write_all(req.as_bytes())?;
+        // One byte past the cap tells "exactly at the cap" from "over it".
+        let mut stream = stream.take(max_response.saturating_add(1));
+        let mut received: u64 = 0;
 
         let mut head: Vec<u8> = Vec::new();
         let mut json_buf: Option<Vec<u8>> = None; // Some => buffer to pretty-print at EOF
@@ -338,6 +410,13 @@ impl Repl {
             let n = stream.read(&mut buf)?;
             if n == 0 {
                 break;
+            }
+            received = received.saturating_add(n as u64);
+            if received > *max_response {
+                writeln!(out)?;
+                return Err(io::Error::other(format!(
+                    "response exceeds {max_response} bytes (raise it with Repl::max_response)"
+                )));
             }
             let mut chunk: &[u8] = &buf[..n];
             if !in_body {
@@ -397,9 +476,9 @@ impl Repl {
                     Body::Upgrade(_) => Err(format!("GET {target} unexpectedly upgrades")),
                 }
             }
-            Surface::Remote { host, port } => {
+            Surface::Remote { .. } => {
                 let mut buf: Vec<u8> = Vec::new();
-                self.remote(host, *port, Method::Get, target, None, &mut buf)
+                self.remote(Method::Get, target, None, &mut buf)
                     .map_err(|e| e.to_string())?;
                 let text = String::from_utf8_lossy(&buf);
                 let text = text.trim();
@@ -540,12 +619,43 @@ fn header_line(header_text: &str, name: &str) -> Option<String> {
     })
 }
 
-fn parse_addr(addr: &str) -> (String, u16) {
-    let rest = addr.trim_prefix("http://");
+/// `host[:port]`, optionally `http://`-prefixed with a trailing `/`. Port
+/// defaults to 80; a malformed one, `https://` or any other scheme is an
+/// error rather than a silent `host = "https"`, port 80.
+fn parse_addr(addr: &str) -> Result<(String, u16), String> {
+    let rest = match addr.trim().split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => rest,
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("https") => {
+            return Err(format!(
+                "{addr}: https is not supported — the REPL has no TLS client; \
+                 connect to the app's plain-http port"
+            ));
+        }
+        Some((scheme, _)) => return Err(format!("{addr}: unsupported scheme '{scheme}'")),
+        None => addr.trim(),
+    };
     let rest = rest.trim_end_matches('/');
-    match rest.split_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse().unwrap_or(80)),
-        None => (rest.to_string(), 80),
+    if rest.is_empty() || rest.contains(['/', '@']) || rest.bytes().any(|b| b <= 0x20) {
+        return Err(format!("{addr}: expected host[:port]"));
+    }
+    match rest.rsplit_once(':') {
+        Some((h, p)) if !p.contains(']') => {
+            let port = p
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p != 0)
+                .ok_or_else(|| format!("{addr}: bad port '{p}'"))?;
+            Ok((
+                h.trim_start_matches('[').trim_end_matches(']').to_string(),
+                port,
+            ))
+        }
+        _ => Ok((
+            rest.trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string(),
+            80,
+        )),
     }
 }
 
@@ -856,13 +966,109 @@ mod tests {
     fn parse_addr_accepts_bare_and_prefixed() {
         assert_eq!(
             parse_addr("127.0.0.1:8080"),
-            ("127.0.0.1".to_string(), 8080)
+            Ok(("127.0.0.1".to_string(), 8080))
         );
         assert_eq!(
             parse_addr("http://localhost:9000/"),
-            ("localhost".to_string(), 9000)
+            Ok(("localhost".to_string(), 9000))
         );
-        assert_eq!(parse_addr("example.test"), ("example.test".to_string(), 80));
+        assert_eq!(
+            parse_addr("example.test"),
+            Ok(("example.test".to_string(), 80))
+        );
+        assert_eq!(parse_addr("[::1]:8080"), Ok(("::1".to_string(), 8080)));
+    }
+
+    #[test]
+    fn parse_addr_refuses_what_it_cannot_honour() {
+        // Used to become host "https", port 80.
+        assert!(
+            parse_addr("https://app.example.com")
+                .unwrap_err()
+                .contains("https is not supported")
+        );
+        for bad in ["ftp://h", "h:abc", "h:0", "h:70000", "u@h:1", "h/x", ""] {
+            assert!(parse_addr(bad).is_err(), "{bad:?} accepted");
+        }
+    }
+
+    /// A one-shot server: accepts one connection, sends `head`, then `body`
+    /// either once or forever. Returns its address.
+    fn serve_once(head: &'static str, body: &'static [u8], forever: bool) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let Ok((mut conn, _)) = listener.accept() else {
+                return;
+            };
+            let mut req = [0u8; 4096];
+            let _ = conn.read(&mut req);
+            let _ = conn.write_all(head.as_bytes());
+            loop {
+                if conn.write_all(body).is_err() || !forever {
+                    return;
+                }
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn remote_response_is_capped_not_buffered_forever() {
+        let addr = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n",
+            &[b' '; 64 * 1024],
+            true,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Repl::connect(&addr).unwrap().eval("get /"));
+        });
+        let out = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("an endless response was buffered without a cap");
+        assert!(out.contains("exceeds"), "{out}");
+    }
+
+    #[test]
+    fn remote_requests_carry_the_bearer_token() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut req = vec![0u8; 4096];
+            let n = conn.read(&mut req).unwrap();
+            req.truncate(n);
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nok");
+            String::from_utf8_lossy_owned(req)
+        });
+        let repl = Repl::connect(&addr).unwrap().bearer("tok-123").unwrap();
+        assert!(repl.eval("get /").contains("ok"));
+        let req = seen.join().unwrap();
+        assert!(
+            req.contains("\r\nAuthorization: Bearer tok-123\r\n"),
+            "{req}"
+        );
+
+        // Header injection and misuse are refused up front.
+        let r = Repl::connect(&addr).unwrap();
+        assert!(r.bearer("a\r\nX-Evil: 1").is_err());
+        let r = Repl::connect(&addr).unwrap();
+        assert!(r.bearer("  ").is_err());
+    }
+
+    #[test]
+    fn small_cap_rejects_a_normal_sized_body() {
+        let addr = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n",
+            &[b'x'; 4096],
+            false,
+        );
+        let out = Repl::connect(&addr)
+            .unwrap()
+            .max_response(1024)
+            .eval("get /");
+        assert!(out.contains("exceeds 1024 bytes"), "{out}");
     }
 
     #[test]

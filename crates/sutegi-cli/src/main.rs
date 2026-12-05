@@ -56,13 +56,20 @@ USAGE:
     sutegi <command> [args]
 
 COMMANDS:
-    new <name>            Scaffold a new sutegi application
-    make:model <Name>     Generate a model under src/models/
-    make:route <name>     Generate a route module under src/routes/
+    new <name>            Scaffold a new sutegi application (a cargo package
+                          name: letters, digits, '_' and '-')
+    make:model <Name>     Generate a model under src/models/ (Name: a Rust
+                          identifier, [A-Za-z][A-Za-z0-9_]*)
+    make:route <name>     Generate a route module under src/routes/ (same rule)
     introspect [url]      Fetch and pretty-print a running app's /__introspect
-                          (default url: http://127.0.0.1:8080/__introspect)
+                          (default url: http://127.0.0.1:8080/__introspect;
+                          plain http only — no TLS client is built in)
     repl [addr]           Interactive REPL against a running app's HTTP surface
                           (default addr: 127.0.0.1:8080)
+
+ENVIRONMENT:
+    SUTEGI_TOKEN          Bearer token sent by `introspect` and `repl` (kept
+                          out of argv so it never shows in `ps`)
     pgext new <dir> [--path <sutegi checkout>]
                           Scaffold a PostgreSQL extension crate
     pgext build [dir] [--pg-config <path>] [--debug]
@@ -156,7 +163,7 @@ fn cmd_pgext(args: &[String]) -> Result<(), String> {
 // ---- new ------------------------------------------------------------------
 
 fn cmd_new(name: Option<&String>) -> Result<(), String> {
-    let name = name.ok_or("usage: sutegi new <name>")?;
+    let name = crate_name(name.ok_or("usage: sutegi new <name>")?)?;
     let root = Path::new(name);
     if root.exists() {
         return Err(format!("'{}' already exists", name));
@@ -199,8 +206,8 @@ fn main() -> std::io::Result<()> {
 
 fn cmd_make_model(name: Option<&String>) -> Result<(), String> {
     let name = name.ok_or("usage: sutegi make:model <Name>")?;
-    let pascal = to_pascal(name);
-    let snake = to_snake(&pascal);
+    let pascal = to_pascal(rust_ident(name)?);
+    let snake = module_name(&pascal)?;
     let table = pluralize(&snake);
     let path = Path::new("src/models").join(format!("{}.rs", snake));
     if path.exists() {
@@ -234,7 +241,7 @@ pub struct {pascal} {{
 
 fn cmd_make_route(name: Option<&String>) -> Result<(), String> {
     let name = name.ok_or("usage: sutegi make:route <name>")?;
-    let snake = to_snake(&to_pascal(name));
+    let snake = module_name(&to_pascal(rust_ident(name)?))?;
     let path = Path::new("src/routes").join(format!("{}.rs", snake));
     if path.exists() {
         return Err(format!("{} already exists", path.display()));
@@ -264,9 +271,20 @@ pub fn register(app: App) -> App {{
 fn cmd_repl(addr: Option<&String>) -> Result<(), String> {
     let default = "127.0.0.1:8080".to_string();
     let addr = addr.unwrap_or(&default);
-    sutegi_repl::Repl::connect(addr)
-        .run()
-        .map_err(|e| e.to_string())
+    let mut repl = sutegi_repl::Repl::connect(addr)?;
+    if let Some(token) = token_from_env()? {
+        repl = repl.bearer(&token)?;
+    }
+    repl.run().map_err(|e| e.to_string())
+}
+
+/// `SUTEGI_TOKEN`, if set and non-empty.
+fn token_from_env() -> Result<Option<String>, String> {
+    match std::env::var("SUTEGI_TOKEN") {
+        Ok(t) if !t.trim().is_empty() => Ok(Some(t.trim().to_string())),
+        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => Err(format!("SUTEGI_TOKEN: {e}")),
+    }
 }
 
 // ---- introspect (tiny HTTP client) ----------------------------------------
@@ -274,7 +292,9 @@ fn cmd_repl(addr: Option<&String>) -> Result<(), String> {
 fn cmd_introspect(url: Option<&String>) -> Result<(), String> {
     let default = "http://127.0.0.1:8080/__introspect".to_string();
     let url = url.unwrap_or(&default);
-    let body = http_get(url).map_err(|e| format!("request failed: {}", e))?;
+    let target = HttpUrl::parse(url)?;
+    let token = token_from_env()?;
+    let body = http_get(&target, token.as_deref()).map_err(|e| format!("request failed: {}", e))?;
     match Json::parse(&body) {
         Ok(j) => {
             println!("{}", j.to_pretty());
@@ -288,35 +308,158 @@ fn cmd_introspect(url: Option<&String>) -> Result<(), String> {
     }
 }
 
-/// A bare-minimum HTTP/1.1 GET client (std only), enough to read an
-/// introspection endpoint.
-fn http_get(url: &str) -> io::Result<String> {
-    let rest = url.trim_prefix("http://");
-    let (authority, path) = match rest.split_once('/') {
-        Some((a, p)) => (a, format!("/{}", p)),
-        None => (rest, "/".to_string()),
-    };
-    let (host, port) = match authority.split_once(':') {
-        Some((h, p)) => (h, p.parse().unwrap_or(80u16)),
-        None => (authority, 80u16),
-    };
+/// Cap on an introspection response. A manifest is kilobytes; anything near
+/// this is not one.
+const MAX_INTROSPECT_BYTES: u64 = 16 * 1024 * 1024;
 
-    let mut stream = TcpStream::connect((host, port))?;
+/// An `http://host[:port][/path]` URL (the scheme may be omitted), parsed
+/// strictly: an unknown scheme, a bad port or stray whitespace is an error,
+/// never a silent fallback to port 80.
+#[derive(Debug, PartialEq, Eq)]
+struct HttpUrl {
+    host: String,
+    port: u16,
+    path: String,
+}
+
+impl HttpUrl {
+    fn parse(url: &str) -> Result<HttpUrl, String> {
+        if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(format!(
+                "url contains whitespace or control characters: {url:?}"
+            ));
+        }
+        let rest = match url.split_once("://") {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => rest,
+            Some((scheme, _)) if scheme.eq_ignore_ascii_case("https") => {
+                return Err(format!(
+                    "{url}: https is not supported — the sutegi CLI has no TLS client. \
+                     Use the app's plain-http port, or `curl {url}`"
+                ));
+            }
+            Some((scheme, _)) => return Err(format!("{url}: unsupported scheme '{scheme}'")),
+            None => url,
+        };
+        let (authority, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        };
+        if authority.contains('@') {
+            return Err(format!("{url}: credentials in the url are not supported"));
+        }
+        let (host, port) = match authority.rsplit_once(':') {
+            // `[::1]` alone has colons but no port.
+            Some((h, p)) if !p.contains(']') => {
+                let port = p
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p != 0)
+                    .ok_or_else(|| format!("{url}: bad port '{p}'"))?;
+                (h, port)
+            }
+            _ => (authority, 80),
+        };
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        if host.is_empty() {
+            return Err(format!("{url}: no host"));
+        }
+        Ok(HttpUrl {
+            host: host.to_string(),
+            port,
+            path: path.to_string(),
+        })
+    }
+}
+
+/// A bare-minimum HTTP/1.1 GET client (std only), enough to read an
+/// introspection endpoint. The response is bounded.
+fn http_get(url: &HttpUrl, token: Option<&str>) -> io::Result<String> {
+    let mut stream = TcpStream::connect((url.host.as_str(), url.port))?;
+    let auth = match token {
+        Some(t) if t.bytes().any(|b| b < 0x20 || b == 0x7f) => {
+            return Err(io::Error::other("SUTEGI_TOKEN contains control characters"));
+        }
+        Some(t) => format!("Authorization: Bearer {t}\r\n"),
+        None => String::new(),
+    };
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\n\r\n",
-        path, host
+        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\n{auth}\r\n",
+        url.path, url.host
     );
     stream.write_all(req.as_bytes())?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw)?;
-
+    let mut raw = Vec::new();
+    stream
+        .take(MAX_INTROSPECT_BYTES + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_INTROSPECT_BYTES {
+        return Err(io::Error::other(format!(
+            "response exceeds {MAX_INTROSPECT_BYTES} bytes"
+        )));
+    }
+    let raw = String::from_utf8_lossy(&raw);
     Ok(match raw.split_once("\r\n\r\n") {
         Some((_headers, body)) => body.to_string(),
-        None => raw,
+        None => raw.into_owned(),
     })
 }
 
 // ---- naming helpers (the convention engine) -------------------------------
+
+/// Longest name a scaffolder accepts.
+const MAX_NAME: usize = 64;
+
+/// Rust's strict and reserved keywords: not usable as a module or package
+/// name.
+const KEYWORDS: &[&str] = &[
+    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
+    "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl",
+    "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref",
+    "return", "self", "static", "struct", "super", "trait", "true", "try", "type", "typeof",
+    "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
+];
+
+/// A model or route name: `[A-Za-z][A-Za-z0-9_]*`. It becomes a Rust type, a
+/// module, a file name and a URL path in generated code, so nothing that
+/// could escape a string literal or a directory gets through.
+fn rust_ident(name: &str) -> Result<&str, String> {
+    let mut bytes = name.bytes();
+    let ok = name.len() <= MAX_NAME
+        && bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !ok {
+        return Err(format!(
+            "invalid name {name:?}: use a Rust identifier, [A-Za-z][A-Za-z0-9_]* \
+             (at most {MAX_NAME} characters)"
+        ));
+    }
+    Ok(name)
+}
+
+/// The snake-case module name for `pascal`, refusing a Rust keyword (it
+/// would not compile as `mod <name>;`).
+fn module_name(pascal: &str) -> Result<String, String> {
+    let snake = to_snake(pascal);
+    if KEYWORDS.contains(&snake.as_str()) {
+        return Err(format!("'{snake}' is a Rust keyword; pick another name"));
+    }
+    Ok(snake)
+}
+
+/// A cargo package name, which `new` also uses as the directory: ASCII
+/// letters, digits, `_` and `-`, starting with a letter, not a keyword.
+fn crate_name(name: &str) -> Result<&str, String> {
+    let mut bytes = name.bytes();
+    let ok = name.len() <= MAX_NAME
+        && bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !ok || KEYWORDS.contains(&name) {
+        return Err(format!(
+            "invalid package name {name:?}: letters, digits, '_' and '-', starting \
+             with a letter, not a Rust keyword (at most {MAX_NAME} characters)"
+        ));
+    }
+    Ok(name)
+}
 
 fn to_pascal(s: &str) -> String {
     s.split(['_', '-', ' '])
@@ -419,6 +562,82 @@ mod tests {
         let tpl = route_template("health_check");
         assert!(tpl.contains("pub fn register(app: App) -> App"));
         assert!(tpl.contains("/health_check"));
+    }
+
+    #[test]
+    fn scaffold_names_cannot_escape_or_inject() {
+        for bad in [
+            "../../x",
+            "/tmp/x",
+            "a/b",
+            "x\"}",
+            "x\";std::process::exit(1);\"",
+            "9lives",
+            "",
+            "blog-post",
+            "café",
+            &"a".repeat(MAX_NAME + 1),
+        ] {
+            assert!(rust_ident(bad).is_err(), "{bad:?} accepted");
+        }
+        for good in ["User", "blog_post", "Http2Client"] {
+            assert_eq!(rust_ident(good), Ok(good));
+        }
+        assert!(module_name("Type").is_err(), "keyword module");
+        assert_eq!(module_name("BlogPost").unwrap(), "blog_post");
+    }
+
+    #[test]
+    fn package_names_follow_cargo_rules() {
+        for good in ["my_app", "my-app", "App2"] {
+            assert_eq!(crate_name(good), Ok(good));
+        }
+        for bad in [
+            "../evil", "/tmp/x", "a\"b", "x}", "1app", "-x", "fn", "a b", "",
+        ] {
+            assert!(crate_name(bad).is_err(), "{bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn introspect_urls_parse_strictly() {
+        let u = |host: &str, port, path: &str| HttpUrl {
+            host: host.to_string(),
+            port,
+            path: path.to_string(),
+        };
+        assert_eq!(
+            HttpUrl::parse("http://127.0.0.1:8080/__introspect"),
+            Ok(u("127.0.0.1", 8080, "/__introspect"))
+        );
+        assert_eq!(
+            HttpUrl::parse("HTTP://example.test"),
+            Ok(u("example.test", 80, "/"))
+        );
+        assert_eq!(
+            HttpUrl::parse("localhost:9000/x"),
+            Ok(u("localhost", 9000, "/x"))
+        );
+        assert_eq!(
+            HttpUrl::parse("http://[::1]:8080/"),
+            Ok(u("::1", 8080, "/"))
+        );
+        assert_eq!(HttpUrl::parse("http://[::1]/"), Ok(u("::1", 80, "/")));
+        // Used to connect to host "https", port 80.
+        let err = HttpUrl::parse("https://app.example.com/__introspect").unwrap_err();
+        assert!(err.contains("https is not supported"), "{err}");
+        for bad in [
+            "ftp://x/",
+            "http://h:notaport/",
+            "http://h:0/",
+            "http://h:99999/",
+            "http://u:p@h/",
+            "http:///x",
+            "http://h/a b",
+            "http://h/\r\nX: y",
+        ] {
+            assert!(HttpUrl::parse(bad).is_err(), "{bad:?} accepted");
+        }
     }
 
     #[test]

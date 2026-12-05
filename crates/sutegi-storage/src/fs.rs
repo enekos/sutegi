@@ -39,7 +39,7 @@ impl FsStorage {
 
     fn object_path(&self, key: &str) -> Result<PathBuf, String> {
         validate_key(key)?;
-        Ok(self.root.join(key))
+        contained(&self.root, key)
     }
 
     fn meta_path(&self, key: &str) -> PathBuf {
@@ -67,6 +67,20 @@ impl FsStorage {
             modified,
         }
     }
+}
+
+/// `root/key`, refusing anything the platform parses as other than plain
+/// names below `root` — the backstop for path semantics [`validate_key`] did
+/// not anticipate (a drive prefix, a root, a `..`).
+fn contained(root: &Path, key: &str) -> Result<PathBuf, String> {
+    let plain = Path::new(key)
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)));
+    let path = root.join(key);
+    if !plain || !path.starts_with(root) {
+        return Err(format!("storage key escapes the store root: {key}"));
+    }
+    Ok(path)
 }
 
 impl Storage for FsStorage {
@@ -400,6 +414,18 @@ mod tests {
         assert_eq!(all.len(), 3);
         assert!(all.iter().all(|m| !m.key.contains(".sutegi-")));
         let _ = fs::remove_dir_all(s.root());
+    }
+
+    #[test]
+    fn joined_paths_stay_under_the_root() {
+        let root = Path::new("/srv/store");
+        assert_eq!(
+            contained(root, "a/b.txt").unwrap(),
+            Path::new("/srv/store/a/b.txt")
+        );
+        for key in ["/etc/passwd", "../x", "a/../../x", "./a"] {
+            assert!(contained(root, key).is_err(), "{key:?}");
+        }
     }
 
     #[test]

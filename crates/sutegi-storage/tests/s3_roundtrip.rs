@@ -4,9 +4,12 @@
 //! verification — is exercised against bytes on the wire rather than a mock.
 //!
 //! The stub enforces the parts a real store enforces and we can check cheaply:
-//! `Authorization` must be present and well-formed, and
+//! `Authorization` must be present and well-formed,
 //! `x-amz-content-sha256` must equal the SHA-256 of the body actually received
-//! (the guarantee that makes plaintext transport tolerable). The signature
+//! (the guarantee that makes plaintext transport tolerable), and a sent
+//! `x-amz-checksum-sha256` is verified, stored, and returned on a
+//! checksum-mode `GET` — as AWS does. Listings are form-encoded like AWS's
+//! (`+` for a space), and an SSE-KMS bucket answers with opaque ETags. The signature
 //! *value* is pinned separately, against AWS's published known-answer vectors,
 //! in `s3.rs`.
 
@@ -14,7 +17,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use sutegi_crypto::{hex, md5, sha256};
+use sutegi_crypto::{base64_encode, hex, md5, sha256};
 use sutegi_storage::{PlainHttp, S3Storage, S3Store, Storage};
 
 const BUCKET: &str = "test-bucket";
@@ -22,6 +25,10 @@ const BUCKET: &str = "test-bucket";
 #[derive(Default)]
 struct Bucket {
     objects: BTreeMap<String, (Vec<u8>, String)>,
+    /// Stored `x-amz-checksum-sha256` values, by key.
+    checksums: BTreeMap<String, String>,
+    /// Answer like an SSE-KMS bucket: ETags that are not the object's MD5.
+    kms: bool,
     /// Keys the stub answers with the wrong bytes, to prove the client checks.
     poison: Vec<String>,
     requests: usize,
@@ -120,24 +127,44 @@ fn serve_one(mut conn: TcpStream, state: &Arc<Mutex<Bucket>>) -> Result<(), Stri
             ),
             _ if key.is_empty() => list(&b, &query),
             "PUT" => {
-                let etag = hex(&md5(&body));
+                let sent = header("x-amz-checksum-sha256");
+                if !sent.is_empty() && sent != base64_encode(&sha256(&body)) {
+                    return finish(
+                        &mut conn,
+                        response(400, &[], b"<Error><Code>BadDigest</Code></Error>".to_vec()),
+                    );
+                }
+                let etag = etag_for(&b, &body);
+                if !sent.is_empty() {
+                    b.checksums.insert(key.clone(), sent);
+                }
                 b.objects
                     .insert(key, (body, header("content-type").to_string()));
-                response(200, &[("ETag", &format!("\"{etag}\""))], Vec::new())
+                let h = kms_headers(&b, &etag);
+                let h: Vec<(&str, &str)> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                response(200, &h, Vec::new())
             }
             "GET" | "HEAD" => match b.objects.get(&key) {
                 Some((bytes, ct)) => {
-                    let etag = hex(&md5(bytes));
+                    let etag = etag_for(&b, bytes);
                     let served = if b.poison.contains(&key) {
                         b"corrupted in flight".to_vec()
                     } else {
                         bytes.clone()
                     };
-                    let head = [
+                    let mut head = vec![
                         ("ETag", format!("\"{etag}\"")),
                         ("Content-Type", ct.clone()),
                         ("Last-Modified", "Mon, 10 Aug 2026 12:00:00 GMT".to_string()),
                     ];
+                    if b.kms {
+                        head.push(("x-amz-server-side-encryption", "aws:kms".to_string()));
+                    }
+                    let checksum = b.checksums.get(&key);
+                    if let Some(c) = checksum.filter(|_| header("x-amz-checksum-mode") == "ENABLED")
+                    {
+                        head.push(("x-amz-checksum-sha256", c.clone()));
+                    }
                     let head: Vec<(&str, &str)> =
                         head.iter().map(|(k, v)| (*k, v.as_str())).collect();
                     if method == "HEAD" {
@@ -170,8 +197,30 @@ fn serve_one(mut conn: TcpStream, state: &Arc<Mutex<Bucket>>) -> Result<(), Stri
             ),
         }
     };
+    finish(&mut conn, resp)
+}
+
+fn finish(conn: &mut TcpStream, resp: Vec<u8>) -> Result<(), String> {
     conn.write_all(&resp).map_err(|e| e.to_string())?;
     conn.flush().map_err(|e| e.to_string())
+}
+
+/// The object's MD5, or — in an SSE-KMS bucket — an ETag of the same shape
+/// that is not.
+fn etag_for(b: &Bucket, bytes: &[u8]) -> String {
+    if b.kms {
+        hex(&md5(&[bytes, b"kms-data-key"].concat()))
+    } else {
+        hex(&md5(bytes))
+    }
+}
+
+fn kms_headers<'a>(b: &Bucket, etag: &'a str) -> Vec<(&'a str, String)> {
+    let mut h = vec![("ETag", format!("\"{etag}\""))];
+    if b.kms {
+        h.push(("x-amz-server-side-encryption", "aws:kms".to_string()));
+    }
+    h
 }
 
 fn response(status: u16, headers: &[(&str, &str)], body: Vec<u8>) -> Vec<u8> {
@@ -224,7 +273,7 @@ fn list(b: &Bucket, query: &str) -> Vec<u8> {
              <LastModified>2026-08-10T12:00:00.000Z</LastModified>\
              <ETag>&quot;{}&quot;</ETag><Size>{}</Size>\
              <StorageClass>STANDARD</StorageClass></Contents>",
-            url_encode(key),
+            aws_list_encode(key),
             hex(&md5(bytes)),
             bytes.len()
         ));
@@ -242,6 +291,12 @@ fn list(b: &Bucket, query: &str) -> Vec<u8> {
         &[("Content-Type", "application/xml")],
         xml.into_bytes(),
     )
+}
+
+/// How AWS encodes a key in a listing under `encoding-type=url`: form
+/// encoding, so a space is `+` and a literal plus is `%2B`.
+fn aws_list_encode(s: &str) -> String {
+    url_encode(s).replace("%20", "+")
 }
 
 fn url_encode(s: &str) -> String {
@@ -351,14 +406,29 @@ fn tampered_download_is_caught_on_the_wire() {
     state.lock().unwrap().poison.push("secret.txt".to_string());
 
     let err = s.get("secret.txt").unwrap_err();
-    assert!(err.contains("etag mismatch"), "{err}");
+    assert!(err.contains("checksum mismatch"), "{err}");
     // Same response, integrity checking off: the caller gets the bad bytes,
     // which is exactly what opting out means.
-    let lax = store(&addr).verify_etag(false);
+    let lax = store(&addr).verify_integrity(false);
     assert_eq!(
         lax.get("secret.txt").unwrap().unwrap(),
         b"corrupted in flight"
     );
+}
+
+#[test]
+fn sse_kms_bucket_round_trips_and_still_catches_tampering() {
+    let (addr, state) = stub();
+    state.lock().unwrap().kms = true;
+    let s = store(&addr);
+    // Opaque 32-hex ETags used to fail every put and get here.
+    s.put("enc/doc.txt", b"encrypted at rest", "text/plain")
+        .unwrap();
+    assert_eq!(s.get("enc/doc.txt").unwrap().unwrap(), b"encrypted at rest");
+    // The stored SHA-256 checksum still guards the download.
+    state.lock().unwrap().poison.push("enc/doc.txt".to_string());
+    let err = s.get("enc/doc.txt").unwrap_err();
+    assert!(err.contains("checksum mismatch"), "{err}");
 }
 
 #[test]
@@ -427,6 +497,11 @@ fn keys_needing_encoding_survive_the_round_trip() {
         listed.contains(&"punct/(paren)[brack]&amp.txt".to_string()),
         "{listed:?}"
     );
+    assert!(
+        listed.contains(&"spaces/a b c.txt".to_string()),
+        "{listed:?}"
+    );
+    assert!(listed.contains(&"plus/a+b=c.txt".to_string()), "{listed:?}");
     assert_eq!(listed.len(), 5);
 }
 

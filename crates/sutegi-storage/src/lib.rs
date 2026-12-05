@@ -169,6 +169,12 @@ pub trait Storage {
 /// non-empty segments, no `.`/`..` segments (path traversal), no backslashes
 /// or control characters, and no segment starting with `.sutegi-` (reserved
 /// for backend internals such as [`FsStorage`]'s metadata mirror).
+///
+/// Also refused, because [`FsStorage`] on Windows would not store what the
+/// key says: `:` (a drive prefix or an alternate data stream), a segment
+/// ending in `.` or a space (Windows strips them, so `a.` and `a` would be
+/// one file), and DOS device names (`CON`, `NUL`, `COM1`, … with or without
+/// an extension), which are devices rather than files.
 pub fn validate_key(key: &str) -> Result<(), String> {
     if key.is_empty() {
         return Err("storage key is empty".to_string());
@@ -197,8 +203,32 @@ pub fn validate_key(key: &str) -> Result<(), String> {
                 "storage key segment uses the reserved '.sutegi-' prefix: {key}"
             ));
         }
+        if seg.contains(':') {
+            return Err(format!("storage key contains ':': {key}"));
+        }
+        if seg.ends_with(['.', ' ']) {
+            return Err(format!(
+                "storage key segment ends with '.' or a space: {key}"
+            ));
+        }
+        if is_dos_device(seg) {
+            return Err(format!(
+                "storage key segment is a reserved device name: {key}"
+            ));
+        }
     }
     Ok(())
+}
+
+/// `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, any case, with
+/// or without an extension (`nul.txt` is the device too).
+fn is_dos_device(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+    match stem.as_bytes() {
+        b"CON" | b"PRN" | b"AUX" | b"NUL" => true,
+        [b'C', b'O', b'M', d] | [b'L', b'P', b'T', d] => (b'1'..=b'9').contains(d),
+        _ => false,
+    }
 }
 
 /// A best-effort MIME type from a key's extension;
@@ -247,6 +277,10 @@ mod tests {
             "avatars/42.png",
             "with space.txt",
             "pct%us_x",
+            ".hidden",
+            "a.b/c.d",
+            "console/conf.txt",
+            "com10",
         ] {
             assert!(validate_key(k).is_ok(), "{k} should be valid");
         }
@@ -266,6 +300,18 @@ mod tests {
             "a\nb",
             ".sutegi-meta/x",
             "a/.sutegi-tmp",
+            // Windows: drive-relative / alternate data streams, names the
+            // filesystem silently strips (aliasing `a.`/`a ` with `a`), and
+            // device names that are not files at all.
+            "c:/x",
+            "a/b:stream",
+            "a./b",
+            "a/b ",
+            "a/b...",
+            "CON",
+            "x/nul.txt",
+            "Com1.log",
+            "lpt9",
         ] {
             assert!(validate_key(k).is_err(), "{k:?} should be rejected");
         }
