@@ -23,27 +23,146 @@ use sutegi_pg::Config;
 pub use sutegi_pg::{Client, PgValue, Pool};
 
 /// Translate the query builder's `?` placeholders into PostgreSQL's positional
-/// `$1, $2, …` form. `?` inside single-quoted string literals is left untouched.
+/// `$1, $2, …` form.
+///
+/// A `?` is a placeholder only in plain SQL text: string literals (`'…'`,
+/// with `''` and `E'\''` escapes), quoted identifiers, dollar-quoted bodies
+/// (`$$…$$`, `$tag$…$tag$`) and `--` / nested `/* */` comments pass through
+/// untouched. `??` is a literal `?`, for the jsonb operators `?`, `?|`, `?&`
+/// (`doc ?? 'key'` → `doc ? 'key'`).
 pub fn to_pg_placeholders(sql: &str) -> String {
-    let mut out = String::with_capacity(sql.len() + 8);
+    let b = sql.as_bytes();
+    // `?` → `$n` grows the text by a byte or two per placeholder; a quarter
+    // of headroom covers dense IN lists without a reallocation.
+    let mut out = String::with_capacity(sql.len() + sql.len() / 4 + 8);
     let mut n = 0u32;
     let mut num = NumBuffer::new();
-    let mut in_str = false;
-    for c in sql.chars() {
-        match c {
-            '\'' => {
-                in_str.toggle();
-                out.push(c);
+    // `sql[copied..i]` is pending verbatim text. Both ends only ever sit on
+    // an ASCII byte (`?`) or the string's ends, so they are char boundaries.
+    let mut copied = 0;
+    let mut i = 0;
+    loop {
+        // Plain text is most of any statement: skip it with one table lookup
+        // per byte, and branch only on the bytes that can start a token.
+        i += b[i..]
+            .iter()
+            .position(|&c| STARTS_TOKEN[usize::from(c)])
+            .unwrap_or(b.len() - i);
+        let Some(&c) = b.get(i) else { break };
+        i = match c {
+            b'\'' => {
+                let escapes =
+                    i > 0 && matches!(b[i - 1], b'E' | b'e') && !(i > 1 && is_ident_byte(b[i - 2]));
+                skip_quoted(b, i, b'\'', escapes)
             }
-            '?' if !in_str => {
-                n += 1;
-                out.push('$');
-                out.push_str(n.format_into(&mut num));
+            b'"' => skip_quoted(b, i, b'"', false),
+            b'-' if b.get(i + 1) == Some(&b'-') => b[i..]
+                .iter()
+                .position(|&c| c == b'\n')
+                .map_or(b.len(), |p| i + p + 1),
+            b'/' if b.get(i + 1) == Some(&b'*') => skip_block_comment(b, i),
+            b'$' if i == 0 || !is_ident_byte(b[i - 1]) => skip_dollar_quote(b, i),
+            b'?' => {
+                out.push_str(&sql[copied..i]);
+                let next = if b.get(i + 1) == Some(&b'?') {
+                    out.push('?');
+                    i + 2
+                } else {
+                    n += 1;
+                    out.push('$');
+                    out.push_str(n.format_into(&mut num));
+                    i + 1
+                };
+                copied = next;
+                next
             }
-            _ => out.push(c),
+            _ => i + 1,
+        };
+    }
+    out.push_str(&sql[copied..]);
+    out
+}
+
+/// Bytes [`to_pg_placeholders`] must look at: placeholders and the openers of
+/// quoted text and comments.
+const STARTS_TOKEN: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut i = 0;
+    let special = b"?'\"-/$";
+    while i < special.len() {
+        table[special[i] as usize] = true;
+        i += 1;
+    }
+    table
+};
+
+/// A byte that continues an unquoted identifier (non-ASCII bytes included).
+fn is_ident_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
+}
+
+/// The index just past the `quote`-delimited token opening at `start`. A
+/// doubled quote is an escaped quote; with `backslash` (an `E''` string) so
+/// is `\'`. Unterminated runs to the end.
+fn skip_quoted(b: &[u8], start: usize, quote: u8, backslash: bool) -> usize {
+    let mut i = start + 1;
+    while let Some(&c) = b.get(i) {
+        if backslash && c == b'\\' {
+            i += 2;
+        } else if c == quote {
+            if b.get(i + 1) != Some(&quote) {
+                return i + 1;
+            }
+            i += 2;
+        } else {
+            i += 1;
         }
     }
-    out
+    b.len()
+}
+
+/// The index just past the (nestable) `/* … */` comment opening at `start`.
+fn skip_block_comment(b: &[u8], start: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < b.len() {
+        match (b[i], b.get(i + 1)) {
+            (b'/', Some(b'*')) => {
+                depth += 1;
+                i += 2;
+            }
+            (b'*', Some(b'/')) => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    b.len()
+}
+
+/// At a `$` that starts a token: skip a whole `$tag$ … $tag$` body, or just
+/// the `$` when it is not a dollar quote (`$1` is a positional parameter —
+/// tags never start with a digit).
+fn skip_dollar_quote(b: &[u8], start: usize) -> usize {
+    let mut j = start + 1;
+    if b.get(j).is_some_and(u8::is_ascii_digit) {
+        return start + 1;
+    }
+    while b.get(j).is_some_and(|&c| c != b'$' && is_ident_byte(c)) {
+        j += 1;
+    }
+    if b.get(j) != Some(&b'$') {
+        return start + 1;
+    }
+    let tag = &b[start..=j];
+    b[j + 1..]
+        .windows(tag.len())
+        .position(|w| w == tag)
+        .map_or(b.len(), |p| j + 1 + p + tag.len())
 }
 
 fn to_pg_value(v: &Value) -> PgValue {
@@ -680,6 +799,34 @@ mod tests {
         assert_eq!(
             to_pg_placeholders("SELECT '? literal' FROM t WHERE a = ?"),
             "SELECT '? literal' FROM t WHERE a = $1"
+        );
+    }
+
+    #[test]
+    fn placeholder_translation_skips_quoted_and_commented_text() {
+        // `??` is a literal `?`: the jsonb key-exists operators.
+        assert_eq!(
+            to_pg_placeholders("SELECT * FROM t WHERE doc ?? ? AND doc ??| ?"),
+            "SELECT * FROM t WHERE doc ? $1 AND doc ?| $2"
+        );
+        // Doubled quotes inside a literal don't end it.
+        assert_eq!(
+            to_pg_placeholders("SELECT 'it''s ?' AS a WHERE b = ?"),
+            "SELECT 'it''s ?' AS a WHERE b = $1"
+        );
+        // E'' strings: a backslash-escaped quote doesn't end the literal.
+        assert_eq!(
+            to_pg_placeholders(r"SELECT E'\'?' AS a, e'x\\' AS b WHERE c = ?"),
+            r"SELECT E'\'?' AS a, e'x\\' AS b WHERE c = $1"
+        );
+        // Quoted identifiers, comments and dollar quotes are opaque.
+        assert_eq!(
+            to_pg_placeholders(
+                "SELECT \"a?\" -- why?\n FROM t /* a /* nested? */ ? */ WHERE x = ? \
+                 AND y = $$ ? $$ AND z = $tag$ it's ? $tag$ AND w = $1x"
+            ),
+            "SELECT \"a?\" -- why?\n FROM t /* a /* nested? */ ? */ WHERE x = $1 \
+             AND y = $$ ? $$ AND z = $tag$ it's ? $tag$ AND w = $1x"
         );
     }
 

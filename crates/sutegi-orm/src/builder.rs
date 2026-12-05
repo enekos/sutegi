@@ -13,7 +13,10 @@ use crate::value::{Dialect, Value};
 ///
 /// Accepts a plain or singly-qualified name of ASCII word characters —
 /// `col`, `table.col`, `table.*`, or `*`. Everything else (spaces, quotes,
-/// parentheses, semicolons, operators, comment markers) is rejected. For
+/// parentheses, semicolons, operators, comment markers) is rejected, and so
+/// is any segment that is a [reserved word](RESERVED): spliced unquoted,
+/// `user` or `current_user` would silently read the session role and `true`
+/// or `null` a literal instead of a column. For
 /// expressions the builder doesn't model (function calls, casts, aliases), use
 /// the `where_raw` escape hatch, which is explicitly the caller's responsibility.
 pub fn valid_identifier(s: &str) -> bool {
@@ -47,6 +50,173 @@ fn is_plain_ident(seg: &[u8]) -> bool {
     seg[1..]
         .iter()
         .all(|&c| c.is_ascii_alphanumeric() || c == b'_')
+        && !is_reserved(seg)
+}
+
+/// Defines [`RESERVED`] and the `match` that recognises it from one word list,
+/// so the two can never drift apart.
+macro_rules! reserved_words {
+    ($(#[$doc:meta])* $($word:literal),* $(,)?) => {
+        $(#[$doc])*
+        const RESERVED: &[&str] = &[$($word),*];
+
+        /// Whether a lowercase identifier is one of [`RESERVED`]: the compiler
+        /// turns the `match` into a length switch and a byte compare.
+        fn is_reserved_lower(word: &str) -> bool {
+            matches!(word, $($word)|*)
+        }
+    };
+}
+
+reserved_words! {
+    /// Postgres' reserved key words (including those reserved except as a
+    /// function or type name): none of them can name an unquoted column there,
+    /// and the niladic ones (`user`, `current_date`, …) and literals (`true`,
+    /// `null`) parse as *values* on both engines. The builder never quotes
+    /// identifiers, so it refuses them outright.
+    "all",
+    "analyse",
+    "analyze",
+    "and",
+    "any",
+    "array",
+    "as",
+    "asc",
+    "asymmetric",
+    "authorization",
+    "binary",
+    "both",
+    "case",
+    "cast",
+    "check",
+    "collate",
+    "collation",
+    "column",
+    "concurrently",
+    "constraint",
+    "create",
+    "cross",
+    "current_catalog",
+    "current_date",
+    "current_role",
+    "current_schema",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "default",
+    "deferrable",
+    "desc",
+    "distinct",
+    "do",
+    "else",
+    "end",
+    "except",
+    "false",
+    "fetch",
+    "for",
+    "foreign",
+    "freeze",
+    "from",
+    "full",
+    "grant",
+    "group",
+    "having",
+    "ilike",
+    "in",
+    "initially",
+    "inner",
+    "intersect",
+    "into",
+    "is",
+    "isnull",
+    "join",
+    "lateral",
+    "leading",
+    "left",
+    "like",
+    "limit",
+    "localtime",
+    "localtimestamp",
+    "natural",
+    "not",
+    "notnull",
+    "null",
+    "offset",
+    "on",
+    "only",
+    "or",
+    "order",
+    "outer",
+    "overlaps",
+    "placing",
+    "primary",
+    "references",
+    "returning",
+    "right",
+    "select",
+    "session_user",
+    "similar",
+    "some",
+    "symmetric",
+    "system_user",
+    "table",
+    "tablesample",
+    "then",
+    "to",
+    "trailing",
+    "true",
+    "union",
+    "unique",
+    "user",
+    "using",
+    "variadic",
+    "verbose",
+    "when",
+}
+
+/// Longest word in [`RESERVED`].
+const RESERVED_MAX_LEN: usize = 17;
+
+/// For each (first letter, last letter) pair, a bit per word length that
+/// occurs in [`RESERVED`]. Ordinary column names miss here on one lookup, so
+/// only real candidates pay for the search.
+const RESERVED_SHAPES: [u32; 26 * 26] = {
+    let mut shapes = [0u32; 26 * 26];
+    let mut i = 0;
+    while i < RESERVED.len() {
+        let w = RESERVED[i].as_bytes();
+        shapes[shape(w[0], w[w.len() - 1])] |= 1 << w.len();
+        i += 1;
+    }
+    shapes
+};
+
+/// Index into [`RESERVED_SHAPES`] for two lowercase ASCII letters.
+const fn shape(first: u8, last: u8) -> usize {
+    (first - b'a') as usize * 26 + (last - b'a') as usize
+}
+
+/// Whether `seg` is one of [`RESERVED`], ASCII case-insensitively. This runs
+/// for every identifier a builder setter takes, so a shape prefilter rejects
+/// almost everything before the word itself is compared.
+#[inline]
+fn is_reserved(seg: &[u8]) -> bool {
+    let (Some(first), Some(last)) = (seg.first(), seg.last()) else {
+        return false;
+    };
+    let (first, last) = (first.to_ascii_lowercase(), last.to_ascii_lowercase());
+    if seg.len() > RESERVED_MAX_LEN
+        || !first.is_ascii_lowercase()
+        || !last.is_ascii_lowercase()
+        || RESERVED_SHAPES[shape(first, last)] & (1 << seg.len()) == 0
+    {
+        return false;
+    }
+    let mut lower = [0u8; RESERVED_MAX_LEN];
+    for (dst, src) in lower.iter_mut().zip(seg) {
+        *dst = src.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&lower[..seg.len()]).is_ok_and(is_reserved_lower)
 }
 
 /// Validate a comparison **operator** that is interpolated into a `WHERE`
@@ -164,15 +334,16 @@ fn sqlite_json_path(segs: &[JsonSeg]) -> String {
     out
 }
 
-/// The Postgres `text[]` literal for parsed segments (`{a,b,0}`), for
-/// binding to `#>>`. Segment characters are parser-restricted, so no array
-/// quoting is ever needed.
+/// The Postgres `text[]` literal for parsed segments (`{"a","b","0"}`), for
+/// binding to `#>>`. Every element is double-quoted: an unquoted `null` is a
+/// NULL element, not the key. Segment characters are parser-restricted, so
+/// nothing inside the quotes needs escaping.
 fn pg_json_path_array(segs: &[JsonSeg]) -> String {
     let parts: Vec<String> = segs
         .iter()
         .map(|s| match s {
-            JsonSeg::Key(k) => k.clone(),
-            JsonSeg::Index(n) => n.to_string(),
+            JsonSeg::Key(k) => format!("\"{k}\""),
+            JsonSeg::Index(n) => format!("\"{n}\""),
         })
         .collect();
     format!("{{{}}}", parts.join(","))
@@ -588,12 +759,21 @@ impl QueryBuilder {
         self
     }
 
+    /// `LIMIT n`. A negative `n` is an error at [`build`](QueryBuilder::build)
+    /// (SQLite reads `LIMIT -1` as "no limit"; Postgres rejects it).
     pub fn limit(mut self, n: i64) -> QueryBuilder {
+        if n < 0 && self.err.is_none() {
+            self.err = Some(format!("limit must be non-negative, got {n}"));
+        }
         self.limit = Some(n);
         self
     }
 
+    /// `OFFSET n`. A negative `n` is an error at [`build`](QueryBuilder::build).
     pub fn offset(mut self, n: i64) -> QueryBuilder {
+        if n < 0 && self.err.is_none() {
+            self.err = Some(format!("offset must be non-negative, got {n}"));
+        }
         self.offset = Some(n);
         self
     }
@@ -618,6 +798,42 @@ impl QueryBuilder {
     /// `Backend::select` default uses. Only JSON features render differently;
     /// a JSON-free query is identical across dialects.
     pub fn build_for(&self, dialect: Dialect) -> Result<(String, Vec<Value>), String> {
+        let (mut sql, params) = self.build_unpaged(dialect)?;
+        if !self.order.is_empty() {
+            let terms: Vec<String> = self
+                .order
+                .iter()
+                .map(|(c, desc)| format!("{} {}", c, if *desc { "DESC" } else { "ASC" }))
+                .collect();
+            sql.push_str(&format!(" ORDER BY {}", terms.join(", ")));
+        }
+        if let Some(n) = self.limit {
+            sql.push_str(&format!(" LIMIT {}", n));
+        }
+        if let Some(n) = self.offset {
+            sql.push_str(&format!(" OFFSET {}", n));
+        }
+        Ok((sql, params))
+    }
+
+    /// The default projection: every column of the base table. With joins a
+    /// bare `*` would return same-named columns (`id`, …) from several tables
+    /// and the row map would keep only the last, so it is qualified to the
+    /// base table — select joined columns explicitly.
+    fn star(&self) -> String {
+        if self.joins.is_empty() {
+            "*".to_string()
+        } else {
+            format!("{}.*", self.table)
+        }
+    }
+
+    /// `SELECT [DISTINCT] … FROM … [JOIN …] [WHERE …] [GROUP BY …]` — the
+    /// query without ordering or paging, shared by [`build_for`] and the
+    /// count subquery.
+    ///
+    /// [`build_for`]: QueryBuilder::build_for
+    fn build_unpaged(&self, dialect: Dialect) -> Result<(String, Vec<Value>), String> {
         if let Some(e) = &self.err {
             return Err(e.clone());
         }
@@ -628,13 +844,13 @@ impl QueryBuilder {
         let mut params = Vec::new();
         let cols = if self.json_selects.is_empty() {
             if self.columns.is_empty() {
-                "*".to_string()
+                self.star()
             } else {
                 self.columns.join(", ")
             }
         } else {
             let mut cols = if self.columns.is_empty() {
-                vec!["*".to_string()]
+                vec![self.star()]
             } else {
                 self.columns.clone()
             };
@@ -666,31 +882,27 @@ impl QueryBuilder {
         if !self.group_by.is_empty() {
             sql.push_str(&format!(" GROUP BY {}", self.group_by.join(", ")));
         }
-        if !self.order.is_empty() {
-            let terms: Vec<String> = self
-                .order
-                .iter()
-                .map(|(c, desc)| format!("{} {}", c, if *desc { "DESC" } else { "ASC" }))
-                .collect();
-            sql.push_str(&format!(" ORDER BY {}", terms.join(", ")));
-        }
-        if let Some(n) = self.limit {
-            sql.push_str(&format!(" LIMIT {}", n));
-        }
-        if let Some(n) = self.offset {
-            sql.push_str(&format!(" OFFSET {}", n));
-        }
         Ok((sql, params))
     }
 
-    /// Build a `SELECT COUNT(*)` over the same table/joins/filters (ignores
-    /// columns/order/limit/group), for pagination totals.
+    /// Build a `SELECT COUNT(*) AS count` of the rows this query returns,
+    /// ignoring order/limit/offset — for pagination totals. A `DISTINCT` or
+    /// grouped query is counted as a subquery (its rows are groups or
+    /// distinct tuples, not table rows); otherwise the count runs directly
+    /// over the table, joins and filters.
     pub fn build_count(&self) -> Result<(String, Vec<Value>), String> {
         self.build_count_for(Dialect::Sqlite)
     }
 
     /// [`build_count`](QueryBuilder::build_count) for an explicit dialect.
     pub fn build_count_for(&self, dialect: Dialect) -> Result<(String, Vec<Value>), String> {
+        if self.distinct || !self.group_by.is_empty() {
+            let (inner, params) = self.build_unpaged(dialect)?;
+            return Ok((
+                format!("SELECT COUNT(*) AS count FROM ({inner}) AS _sutegi_count"),
+                params,
+            ));
+        }
         if let Some(e) = &self.err {
             return Err(e.clone());
         }
@@ -886,7 +1098,9 @@ impl<T> Page<T> {
         if self.per_page <= 0 {
             0
         } else {
-            (self.total + self.per_page - 1) / self.per_page
+            // Not `(total + per_page - 1) / per_page`: that overflows for a
+            // caller-supplied per_page near i64::MAX.
+            self.total / self.per_page + i64::from(self.total % self.per_page > 0)
         }
     }
     pub fn has_next(&self) -> bool {
@@ -915,6 +1129,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reserved_words_are_sorted_lowercase_and_bounded() {
+        assert!(
+            RESERVED.windows(2).all(|w| w[0] < w[1]),
+            "sorted, no duplicates"
+        );
+        for w in RESERVED {
+            assert_eq!(w, &w.to_ascii_lowercase());
+            assert!(w.len() <= RESERVED_MAX_LEN, "{w}");
+            let b = w.as_bytes();
+            assert!(
+                b[0].is_ascii_lowercase() && b[b.len() - 1].is_ascii_lowercase(),
+                "{w}"
+            );
+            assert!(
+                is_reserved(b) && is_reserved(w.to_ascii_uppercase().as_bytes()),
+                "{w}"
+            );
+        }
+        assert!(is_reserved(b"CURRENT_USER") && is_reserved(b"User") && !is_reserved(b"users"));
+    }
+
+    #[test]
     fn identifier_validation_accepts_and_rejects() {
         // Legitimate names, qualified names, and wildcards.
         for ok in ["id", "user_id", "_x", "users.name", "users.*", "*", "a1"] {
@@ -935,6 +1171,97 @@ mod tests {
         ] {
             assert!(!valid_identifier(bad), "should reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn identifier_validation_rejects_reserved_words() {
+        // Keywords that parse as values or niladic functions would silently
+        // change meaning (`user` is the session role on Postgres, `true` a
+        // literal); the rest are syntax errors on Postgres anyway.
+        for bad in [
+            "user",
+            "USER",
+            "current_user",
+            "session_user",
+            "current_timestamp",
+            "true",
+            "null",
+            "order",
+            "t.user",
+            "user.id",
+        ] {
+            assert!(!valid_identifier(bad), "should reject {bad:?}");
+        }
+        for ok in [
+            "users", "user_id", "username", "nullable", "orders", "key", "value",
+        ] {
+            assert!(valid_identifier(ok), "should accept {ok:?}");
+        }
+        assert!(QueryBuilder::table("t").select(&["user"]).build().is_err());
+    }
+
+    #[test]
+    fn negative_limit_and_offset_are_rejected() {
+        assert!(QueryBuilder::table("t").limit(-1).build().is_err());
+        assert!(QueryBuilder::table("t").offset(-5).build().is_err());
+        assert!(QueryBuilder::table("t").limit(0).offset(0).build().is_ok());
+    }
+
+    #[test]
+    fn joins_project_the_base_table_by_default() {
+        // `SELECT *` over a join returns same-named columns twice and the
+        // row map keeps only one of them — `users.id` would clobber `todos.id`.
+        let (sql, _) = QueryBuilder::table("todos")
+            .join("users", "users.id", "todos.user_id")
+            .build()
+            .unwrap();
+        assert_eq!(
+            sql,
+            "SELECT todos.* FROM todos JOIN users ON users.id = todos.user_id"
+        );
+        // An explicit selection is left alone.
+        let (sql, _) = QueryBuilder::table("todos")
+            .left_join("users", "users.id", "todos.user_id")
+            .select(&["users.name"])
+            .build()
+            .unwrap();
+        assert_eq!(
+            sql,
+            "SELECT users.name FROM todos LEFT JOIN users ON users.id = todos.user_id"
+        );
+    }
+
+    #[test]
+    fn count_wraps_distinct_and_grouped_queries() {
+        let (sql, params) = QueryBuilder::table("t")
+            .distinct()
+            .select(&["owner"])
+            .filter("done", "=", Value::Bool(true))
+            .order_by("owner", false)
+            .limit(5)
+            .build_count()
+            .unwrap();
+        assert_eq!(
+            sql,
+            "SELECT COUNT(*) AS count FROM (SELECT DISTINCT owner FROM t WHERE done = ?) AS _sutegi_count"
+        );
+        assert_eq!(params, vec![Value::Bool(true)]);
+        let (sql, _) = QueryBuilder::table("t")
+            .select(&["owner"])
+            .group_by(&["owner"])
+            .build_count()
+            .unwrap();
+        assert_eq!(
+            sql,
+            "SELECT COUNT(*) AS count FROM (SELECT owner FROM t GROUP BY owner) AS _sutegi_count"
+        );
+    }
+
+    #[test]
+    fn pg_json_path_elements_are_quoted() {
+        // An unquoted `null` element is SQL NULL inside a text[] literal.
+        let segs = parse_json_path("$.null.a[0]").unwrap();
+        assert_eq!(pg_json_path_array(&segs), r#"{"null","a","0"}"#);
     }
 
     #[test]
@@ -1256,8 +1583,8 @@ mod tests {
             sql,
             "SELECT *, meta #>> ? AS author FROM docs WHERE (meta #>> ?)::numeric > ?"
         );
-        assert_eq!(params[0], Value::Text("{author,name}".into()));
-        assert_eq!(params[1], Value::Text("{stats,views}".into()));
+        assert_eq!(params[0], Value::Text(r#"{"author","name"}"#.into()));
+        assert_eq!(params[1], Value::Text(r#"{"stats","views"}"#.into()));
 
         // Text comparison: no cast on either side.
         let qb = QueryBuilder::table("docs").where_json(

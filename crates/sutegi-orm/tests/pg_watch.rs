@@ -12,6 +12,16 @@ use sutegi_orm::pg::Pg;
 use sutegi_orm::watch::Watcher;
 use sutegi_orm::{Backend, QueryBuilder, Transactional, Value};
 
+/// The reconnect test kills every LISTEN session it can see, so the tests in
+/// this binary take turns.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn db() -> Option<Pg> {
     let url = std::env::var("SUTEGI_PG_TEST_URL").ok()?;
     Some(Pg::connect(&url, 4).unwrap())
@@ -23,6 +33,7 @@ fn cross_session_writes_push_diffs() {
         eprintln!("skipping: SUTEGI_PG_TEST_URL not set");
         return;
     };
+    let _serial = serial();
     pg.pool()
         .batch(
             "DROP TABLE IF EXISTS watch_todos; \
@@ -97,4 +108,85 @@ fn cross_session_writes_push_diffs() {
     });
     assert!(miss.is_err());
     assert!(sub.recv_timeout(Duration::from_millis(500)).is_none());
+}
+
+#[test]
+fn listener_reconnects_after_its_session_dies() {
+    let Some(pg) = db() else {
+        eprintln!("skipping: SUTEGI_PG_TEST_URL not set");
+        return;
+    };
+    let _serial = serial();
+    pg.pool()
+        .batch(
+            "DROP TABLE IF EXISTS watch_reconnect; \
+             CREATE TABLE watch_reconnect (id BIGSERIAL PRIMARY KEY, title TEXT)",
+        )
+        .unwrap();
+    let watcher = Watcher::postgres(&pg).unwrap();
+    let sub = watcher
+        .watch(QueryBuilder::table("watch_reconnect"), "id")
+        .unwrap();
+
+    // Kill the LISTEN session from outside (a failover, an idle reaper).
+    let killed = pg
+        .query(
+            "SELECT pg_terminate_backend(pid) AS ok FROM pg_stat_activity \
+             WHERE pid <> pg_backend_pid() AND query ILIKE 'LISTEN%'",
+            &[],
+        )
+        .unwrap();
+    assert!(!killed.is_empty(), "no LISTEN session found");
+
+    // A write while the pump is down is not lost: the reconnect resyncs.
+    let other = db().unwrap();
+    other
+        .insert(
+            "watch_reconnect",
+            &[("title", Value::Text("during outage".into()))],
+            "id",
+        )
+        .unwrap();
+    let change = sub
+        .recv_timeout(Duration::from_secs(10))
+        .expect("change after reconnect");
+    assert_eq!(change.added.len(), 1);
+
+    // And notifications flow again on the new session.
+    other
+        .insert(
+            "watch_reconnect",
+            &[("title", Value::Text("after".into()))],
+            "id",
+        )
+        .unwrap();
+    let change = sub
+        .recv_timeout(Duration::from_secs(10))
+        .expect("change on the new session");
+    assert_eq!(change.added.len(), 1);
+}
+
+#[test]
+fn mixed_case_table_names_route_notifications() {
+    let Some(pg) = db() else {
+        eprintln!("skipping: SUTEGI_PG_TEST_URL not set");
+        return;
+    };
+    let _serial = serial();
+    pg.pool()
+        .batch(
+            "DROP TABLE IF EXISTS watch_mixed; \
+             CREATE TABLE watch_mixed (id BIGSERIAL PRIMARY KEY, title TEXT)",
+        )
+        .unwrap();
+    let watcher = Watcher::postgres(&pg).unwrap();
+    // Unquoted identifiers fold to lower case, so this *is* watch_mixed —
+    // but TG_TABLE_NAME reports the folded name.
+    let sub = watcher
+        .watch(QueryBuilder::table("Watch_Mixed"), "id")
+        .unwrap();
+    pg.insert("watch_mixed", &[("title", Value::Text("x".into()))], "id")
+        .unwrap();
+    let change = sub.recv_timeout(Duration::from_secs(5)).expect("added");
+    assert_eq!(change.added.len(), 1);
 }

@@ -63,24 +63,40 @@ fn lock_registry() -> MutexGuard<'static, BTreeSet<String>> {
 
 struct Inner {
     /// Idle, ready-to-use connections.
-    idle: Vec<Connection>,
+    idle: Vec<Pooled>,
     /// Live connections (idle + checked out). Capped at `max_size`.
     open: usize,
 }
 
-/// A small blocking SQLite connection pool. Connections are opened lazily up to
-/// `max_size` and returned on checkin.
-/// A table-change callback installed on every pooled connection — the
-/// SQLite leg of [`crate::watch`]. Boxed so the pool stays hook-agnostic.
+/// A table-change callback fed by every pooled connection — the SQLite leg
+/// of [`crate::watch`]. Boxed so the pool stays hook-agnostic.
 type ChangeHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// A pooled connection plus, once a change hook is attached, the tables its
+/// transactions have written.
+struct Pooled {
+    conn: Connection,
+    changes: Option<Arc<Mutex<Changes>>>,
+}
+
+/// Tables written by one connection: `pending` for the open transaction,
+/// `committed` for transactions that committed but haven't been reported.
+/// Both are sets of table names, so bounded by the schema.
+#[derive(Default)]
+struct Changes {
+    pending: BTreeSet<String>,
+    committed: BTreeSet<String>,
+}
+
+/// A small blocking SQLite connection pool. Connections are opened lazily up to
+/// `max_size` and returned on checkin.
 struct SqlitePool {
     source: Source,
     max_size: usize,
     /// Advisory-lock namespace — computed once (memory ids are sequential).
     lock_ns: String,
-    /// Change hook applied to current + future connections (see
-    /// [`Db::set_change_hook`]).
+    /// Change hook reported to after each commit; attached to a connection
+    /// at its next checkout (see [`Db::set_change_hook`]).
     change_hook: Mutex<Option<ChangeHook>>,
     state: (Mutex<Inner>, Condvar),
 }
@@ -102,8 +118,8 @@ impl SqlitePool {
         }
     }
 
-    fn connect(&self) -> Result<Connection, String> {
-        let mut conn = match &self.source {
+    fn connect(&self) -> Result<Pooled, String> {
+        let conn = match &self.source {
             Source::Memory => Connection::open_in_memory().map_err(|e| e.to_string())?,
             Source::File(path) => {
                 let conn = Connection::open(path).map_err(|e| e.to_string())?;
@@ -118,46 +134,67 @@ impl SqlitePool {
         // default LRU holds 16). Schema changes are safe: prepare_v2
         // re-prepares stale statements transparently.
         conn.set_prepared_statement_cache_capacity(64);
-        if let Some(hook) = self.change_hook.lock().unwrap().clone() {
-            install_change_hook(&mut conn, hook);
-        }
-        Ok(conn)
+        Ok(Pooled {
+            conn,
+            changes: None,
+        })
     }
 
-    /// Install `hook` on every current idle connection and on all future
-    /// ones. A connection checked out across this call picks the hook up on
-    /// its next checkout (documented in [`crate::watch`]).
+    /// Report commits to `hook` from now on. Each connection gets its hooks
+    /// at its next checkout, so one checked out across this call misses
+    /// that checkout's writes (documented in [`crate::watch`]).
     fn set_change_hook(&self, hook: ChangeHook) {
-        *self.change_hook.lock().unwrap() = Some(hook.clone());
-        let mut inner = self.state.0.lock().unwrap();
-        for conn in &mut inner.idle {
-            install_change_hook(conn, hook.clone());
-        }
+        *self
+            .change_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
     }
 
     /// Check a connection out, run `f`, and return it to the pool. A connection
     /// is only reused, never silently swapped, so a transaction pinned inside
-    /// `f` stays on one connection.
+    /// `f` stays on one connection. Tables committed during `f` are reported
+    /// to the change hook once `f` is done — after the commit is visible to
+    /// every other connection, never from inside SQLite's commit callback.
     fn with<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T, String>) -> Result<T, String> {
-        let mut conn = self.checkout()?;
+        let mut pooled = self.checkout()?;
+        let hook = self
+            .change_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let slot = DropGuard::new(self, SqlitePool::discard);
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut conn))) {
+        if hook.is_some() && pooled.changes.is_none() {
+            pooled.changes = Some(install_change_hooks(&mut pooled.conn)?);
+        }
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut pooled.conn)));
+        let committed = pooled.changes.as_ref().map(|changes| {
+            std::mem::take(
+                &mut changes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .committed,
+            )
+        });
+        match outcome {
             Ok(result) => {
                 DropGuard::dismiss(slot);
-                self.checkin(conn);
+                self.checkin(pooled);
+                report(hook.as_ref(), committed);
                 result
             }
             Err(payload) => {
-                if !conn.is_autocommit() && conn.execute_batch("ROLLBACK").is_ok() {
+                if !pooled.conn.is_autocommit() && pooled.conn.execute_batch("ROLLBACK").is_ok() {
                     DropGuard::dismiss(slot);
-                    self.checkin(conn);
+                    self.checkin(pooled);
                 }
+                report(hook.as_ref(), committed);
                 std::panic::resume_unwind(payload)
             }
         }
     }
 
-    fn checkout(&self) -> Result<Connection, String> {
+    fn checkout(&self) -> Result<Pooled, String> {
         let (lock, cvar) = &self.state;
         let mut inner = lock.lock().unwrap();
         loop {
@@ -181,7 +218,7 @@ impl SqlitePool {
         }
     }
 
-    fn checkin(&self, conn: Connection) {
+    fn checkin(&self, conn: Pooled) {
         let (lock, cvar) = &self.state;
         let mut inner = lock.lock().unwrap();
         inner.idle.push(conn);
@@ -196,13 +233,58 @@ impl SqlitePool {
     }
 }
 
-/// Wire rusqlite's `update_hook` to a [`ChangeHook`]: the callback fires
-/// synchronously inside every INSERT/UPDATE/DELETE on this connection with
-/// the table name — the watcher fans it out from there.
-fn install_change_hook(conn: &mut Connection, hook: ChangeHook) {
-    let _ = conn.update_hook(Some(move |_action, _db: &str, table: &str, _rowid: i64| {
-        hook(table)
-    }));
+/// Hand each committed table to `hook`, outside every pool lock.
+fn report(hook: Option<&ChangeHook>, committed: Option<BTreeSet<String>>) {
+    if let (Some(hook), Some(tables)) = (hook, committed) {
+        for table in &tables {
+            hook(table);
+        }
+    }
+}
+
+/// Track the tables this connection's transactions write:
+///
+/// - the **pre-update** hook notes each row change's table as pending. Unlike
+///   `update_hook` it also fires for `WITHOUT ROWID` tables, and while it is
+///   registered SQLite turns off the truncate optimisation, so an unfiltered
+///   `DELETE FROM t` deletes (and reports) row by row instead of silently;
+/// - the **commit** hook moves pending tables to committed (it fires just
+///   before the commit lands, so [`SqlitePool::with`] reports them only once
+///   the statement or transaction has returned);
+/// - the **rollback** hook discards pending tables — a rolled-back write
+///   never reaches a watcher.
+fn install_change_hooks(conn: &mut Connection) -> Result<Arc<Mutex<Changes>>, String> {
+    let changes = Arc::new(Mutex::new(Changes::default()));
+    // Each hook recovers a poisoned lock: the sets stay valid whatever a
+    // panicking holder did, and a panic must not unwind back into SQLite.
+    let on_write = changes.clone();
+    conn.preupdate_hook(Some(
+        move |_action, _db: &str, table: &str, _case: &rusqlite::hooks::PreUpdateCase| {
+            let mut c = on_write.lock().unwrap_or_else(PoisonError::into_inner);
+            if !c.pending.contains(table) {
+                c.pending.insert(table.to_string());
+            }
+        },
+    ))
+    .map_err(|e| e.to_string())?;
+    let on_commit = changes.clone();
+    conn.commit_hook(Some(move || {
+        let mut c = on_commit.lock().unwrap_or_else(PoisonError::into_inner);
+        let pending = std::mem::take(&mut c.pending);
+        c.committed.extend(pending);
+        false // let the commit proceed
+    }))
+    .map_err(|e| e.to_string())?;
+    let on_rollback = changes.clone();
+    conn.rollback_hook(Some(move || {
+        on_rollback
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+            .clear();
+    }))
+    .map_err(|e| e.to_string())?;
+    Ok(changes)
 }
 
 /// A pooled SQLite handle: cheap to [`clone`](Clone), `Send + Sync`, and a
@@ -707,6 +789,14 @@ mod tests {
     use crate::value::{ColType, Column};
     use crate::{DeleteBuilder, QueryBuilder, UpdateBuilder};
 
+    impl Db {
+        fn execute_batch_for_test(&self, sql: &str) {
+            self.pool
+                .with(|c| c.execute_batch(sql).map_err(|e| e.to_string()))
+                .unwrap();
+        }
+    }
+
     fn todos_schema() -> TableSchema {
         TableSchema::new("todos")
             .column(Column::new("id", ColType::Integer).primary())
@@ -750,6 +840,53 @@ mod tests {
         let _guard = a.try_lock("job").unwrap().expect("first acquire");
         assert!(b.try_lock("job").unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn join_without_a_selection_keeps_the_base_rows_ids() {
+        let db = Db::memory().unwrap();
+        db.execute_batch_for_test(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT); \
+             CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT, user_id INTEGER); \
+             INSERT INTO users (id, name) VALUES (7, 'ada'); \
+             INSERT INTO posts (id, title, user_id) VALUES (1, 'hello', 7);",
+        );
+        let rows = db
+            .select(&QueryBuilder::table("posts").join("users", "users.id", "posts.user_id"))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("id").and_then(Json::as_i64), Some(1));
+        assert_eq!(rows[0].get("title").and_then(Json::as_str), Some("hello"));
+    }
+
+    #[test]
+    fn count_and_paginate_honour_group_by_and_distinct() {
+        let db = Db::memory().unwrap();
+        db.execute_batch_for_test(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, owner TEXT); \
+             INSERT INTO items (owner) VALUES ('a'), ('a'), ('b');",
+        );
+        let grouped = QueryBuilder::table("items")
+            .select(&["owner"])
+            .group_by(&["owner"]);
+        assert_eq!(db.count(&grouped).unwrap(), 2);
+        let distinct = QueryBuilder::table("items").select(&["owner"]).distinct();
+        assert_eq!(db.count(&distinct).unwrap(), 2);
+        let page = db
+            .paginate(&distinct.clone().order_by("owner", false), 1, 10)
+            .unwrap();
+        assert_eq!((page.total, page.items.len()), (2, 2));
+    }
+
+    #[test]
+    fn paginate_rejects_an_overflowing_offset() {
+        let db = Db::memory().unwrap();
+        db.migrate(&todos_schema()).unwrap();
+        let err = db
+            .paginate(&QueryBuilder::table("todos"), i64::MAX, 2)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(err.contains("page"), "{err}");
     }
 
     #[test]

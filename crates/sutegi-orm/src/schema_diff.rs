@@ -878,19 +878,7 @@ fn render_sqlite(op: &SchemaOp, before: &[TableSchema]) -> Result<Vec<String>, S
             stmts
         }
         SchemaOp::DropColumn { table, column } => {
-            let needs_rebuild = before
-                .iter()
-                .find(|schema| schema.table == *table)
-                .is_some_and(|schema| {
-                    schema
-                        .col(&column.name)
-                        .is_some_and(|c| c.primary || c.unique)
-                        || schema
-                            .foreign_keys
-                            .iter()
-                            .any(|fk| fk.column == column.name)
-                });
-            if needs_rebuild {
+            if drop_column_needs_rebuild(table, &column.name, before) {
                 sqlite_rebuild(op, table, before)?
             } else {
                 vec![format!("ALTER TABLE {} DROP COLUMN {}", table, column.name)]
@@ -912,9 +900,41 @@ fn render_sqlite(op: &SchemaOp, before: &[TableSchema]) -> Result<Vec<String>, S
     })
 }
 
+/// SQLite's `DROP COLUMN` refuses a primary-key, unique or foreign-key
+/// column; those drops go through a rebuild instead.
+fn drop_column_needs_rebuild(table: &str, column: &str, before: &[TableSchema]) -> bool {
+    before
+        .iter()
+        .find(|schema| schema.table == table)
+        .is_some_and(|schema| {
+            schema.col(column).is_some_and(|c| c.primary || c.unique)
+                || schema.foreign_keys.iter().any(|fk| fk.column == column)
+        })
+}
+
+/// The table [`render`] rebuilds (create-new / copy / drop / rename) for `op`
+/// on SQLite, if it does. A rebuild drops the table's triggers with it, so
+/// the executor re-creates them afterwards.
+pub(crate) fn sqlite_rebuild_target<'a>(
+    op: &'a SchemaOp,
+    before: &[TableSchema],
+) -> Option<&'a str> {
+    match op {
+        SchemaOp::AlterColumn { table, .. }
+        | SchemaOp::AddForeignKey { table, .. }
+        | SchemaOp::DropForeignKey { table, .. } => Some(table),
+        SchemaOp::DropColumn { table, column } => {
+            drop_column_needs_rebuild(table, &column.name, before).then_some(table.as_str())
+        }
+        _ => None,
+    }
+}
+
 /// The SQLite table-rebuild dance for changes it can't do in place: create a
 /// new table with the desired shape, copy the shared columns across, drop the
 /// old table, rename the new one into place, and recreate its indexes.
+/// Triggers can't be rendered from a schema; the migrator re-creates them
+/// from the live database (see [`sqlite_rebuild_target`]).
 ///
 /// FK enforcement is off by default on sutegi's connections (no
 /// `PRAGMA foreign_keys=ON`), so the drop/rename is safe inside the migration's

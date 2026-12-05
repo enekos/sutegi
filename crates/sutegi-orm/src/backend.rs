@@ -467,9 +467,9 @@ pub trait Backend {
 
     /// Run a paginated query (1-based `page`): the page's rows plus the total.
     fn paginate(&self, qb: &QueryBuilder, page: i64, per_page: i64) -> Result<Page<Json>, String> {
-        let (page, per_page) = (page.max(1), per_page.max(1));
+        let (page, per_page, offset) = page_window(page, per_page)?;
         let total = self.count(qb)?;
-        let items = self.select(&qb.clone().limit(per_page).offset((page - 1) * per_page))?;
+        let items = self.select(&qb.clone().limit(per_page).offset(offset))?;
         Ok(Page {
             items,
             total,
@@ -488,9 +488,9 @@ pub trait Backend {
     where
         Self: Sized,
     {
-        let (page, per_page) = (page.max(1), per_page.max(1));
+        let (page, per_page, offset) = page_window(page, per_page)?;
         let total = self.count(qb)?;
-        let items = self.fetch::<T>(&qb.clone().limit(per_page).offset((page - 1) * per_page))?;
+        let items = self.fetch::<T>(&qb.clone().limit(per_page).offset(offset))?;
         Ok(Page {
             items,
             total,
@@ -498,6 +498,17 @@ pub trait Backend {
             per_page,
         })
     }
+}
+
+/// Clamp a 1-based `page` and `per_page` to at least 1 and compute the row
+/// offset. Both usually come straight from a query string, so an offset that
+/// overflows `i64` is an error, not a wrap or a panic.
+fn page_window(page: i64, per_page: i64) -> Result<(i64, i64, i64), String> {
+    let (page, per_page) = (page.max(1), per_page.max(1));
+    let offset = (page - 1)
+        .checked_mul(per_page)
+        .ok_or_else(|| format!("paginate: page {page} × per_page {per_page} overflows"))?;
+    Ok((page, per_page, offset))
 }
 
 /// A [`Backend`] that can run a closure inside a transaction — the seam that

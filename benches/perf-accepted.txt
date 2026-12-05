@@ -29,3 +29,11 @@ e2e_ws_echo
 # the validation itself is a single pass over each node's own keywords. That
 # pass already beats master; the check is the feature.
 validate_schema
+
+# +~5% locally, +~11-14% on shared CI runners, and intended: every identifier a
+# builder takes is refused if it is a reserved word (`user`, `current_user`,
+# `true`, `null` parse as values, not columns). The check is a compile-time
+# shape table plus a generated `match`, ~4ns per identifier; with it stubbed
+# out these benches match master. update_builder stays gated (back at parity).
+query_builder
+query_builder_wide

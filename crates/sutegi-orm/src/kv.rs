@@ -31,7 +31,7 @@
 //! ```
 
 use crate::backend::Backend;
-use crate::value::Value;
+use crate::value::{Dialect, Value};
 use sutegi_crypto::now_millis;
 use sutegi_json::Json;
 
@@ -52,11 +52,20 @@ impl<B: Backend> Kv<B> {
     }
 
     /// A store over a named table (e.g. a separate `sessions` or `cache` table).
-    pub fn with_table(backend: B, table: &str) -> Kv<B> {
-        Kv {
+    ///
+    /// # Errors
+    ///
+    /// `table` is spliced into every statement, so it must be a plain or
+    /// schema-qualified identifier that passes the query builder's check
+    /// (no quotes, operators or reserved words).
+    pub fn with_table(backend: B, table: &str) -> Result<Kv<B>, String> {
+        if !crate::builder::valid_identifier(table) || table.contains('*') {
+            return Err(format!("kv: invalid table identifier: {table:?}"));
+        }
+        Ok(Kv {
             backend,
             table: table.to_string(),
-        }
+        })
     }
 
     /// The underlying backend, for mixing KV and relational access.
@@ -154,19 +163,26 @@ impl<B: Backend> Kv<B> {
         self.decode_pairs(self.backend.query(&sql, &[Value::Text(ns.to_string())])?)
     }
 
-    /// Every `(key, value)` pair in `ns` whose key starts with `prefix`.
+    /// Every `(key, value)` pair in `ns` whose key starts with `prefix` —
+    /// literally and case-sensitively on both engines (`_`, `%`, `*` in the
+    /// prefix are just characters).
     pub fn scan_prefix(&self, ns: &str, prefix: &str) -> Result<Vec<(String, Json)>, String> {
+        // Not LIKE: its wildcards would need escaping, and SQLite's LIKE is
+        // ASCII case-insensitive while Postgres' is not. SQLite's GLOB is
+        // case-sensitive and still uses the (ns, key) index for a literal
+        // prefix; Postgres' starts_with is exact under any collation.
+        let (pred, pattern) = match self.backend.dialect() {
+            Dialect::Sqlite => ("key GLOB ?", format!("{}*", glob_escape(prefix))),
+            Dialect::Postgres => ("starts_with(key, ?)", prefix.to_string()),
+        };
         let sql = format!(
-            "SELECT key, value FROM {} WHERE ns = ? AND key LIKE ? ORDER BY key ASC",
+            "SELECT key, value FROM {} WHERE ns = ? AND {pred} ORDER BY key ASC",
             self.table
         );
-        self.decode_pairs(self.backend.query(
-            &sql,
-            &[
-                Value::Text(ns.to_string()),
-                Value::Text(format!("{}%", prefix)),
-            ],
-        )?)
+        self.decode_pairs(
+            self.backend
+                .query(&sql, &[Value::Text(ns.to_string()), Value::Text(pattern)])?,
+        )
     }
 
     /// Number of keys in `ns`.
@@ -202,6 +218,24 @@ impl<B: Backend> Kv<B> {
             })
             .collect()
     }
+}
+
+/// Escape SQLite GLOB metacharacters: each of `*`, `?`, `[` becomes a
+/// one-character class (`[*]`), which matches it literally. `]` outside a
+/// class is already literal.
+fn glob_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '*' | '?' | '[' => {
+                out.push('[');
+                out.push(c);
+                out.push(']');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(all(test, feature = "sqlite"))]
@@ -268,10 +302,40 @@ mod tests {
     }
 
     #[test]
+    fn scan_prefix_is_literal_and_case_sensitive() {
+        let kv = kv();
+        for k in ["a_b", "axb", "a%c", "abc", "A_b", "a*z", "a[1]", "a?"] {
+            kv.set("n", k, &Json::int(1)).unwrap();
+        }
+        let keys = |p: &str| -> Vec<String> {
+            kv.scan_prefix("n", p)
+                .unwrap()
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect()
+        };
+        assert_eq!(keys("a_"), vec!["a_b"]);
+        assert_eq!(keys("a%"), vec!["a%c"]);
+        assert_eq!(keys("A"), vec!["A_b"]);
+        assert_eq!(keys("a*"), vec!["a*z"]);
+        assert_eq!(keys("a["), vec!["a[1]"]);
+        assert_eq!(keys("a?"), vec!["a?"]);
+        assert_eq!(keys("").len(), 8);
+    }
+
+    #[test]
+    fn with_table_rejects_invalid_identifiers() {
+        let db = Db::memory().unwrap();
+        assert!(Kv::with_table(db.clone(), "kv; DROP TABLE users").is_err());
+        assert!(Kv::with_table(db.clone(), "user").is_err());
+        assert!(Kv::with_table(db, "cache").is_ok());
+    }
+
+    #[test]
     fn separate_tables_are_isolated() {
         let db = Db::memory().unwrap();
         // Two logical stores backed by different tables.
-        let cache = Kv::with_table(db, "cache");
+        let cache = Kv::with_table(db, "cache").unwrap();
         cache.migrate().unwrap();
         cache.set("http", "GET /x", &Json::str("hit")).unwrap();
         assert_eq!(cache.get("http", "GET /x").unwrap(), Some(Json::str("hit")));

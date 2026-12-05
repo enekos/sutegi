@@ -127,3 +127,50 @@ fn json_containment_matches_subset_docs() {
         .unwrap();
     assert_eq!(tagged_db.len(), 1);
 }
+
+#[test]
+fn json_path_key_named_null_is_a_key() {
+    let Some(pg) = db() else {
+        eprintln!("skipping: SUTEGI_PG_TEST_URL not set");
+        return;
+    };
+    pg.pool()
+        .batch(
+            "DROP TABLE IF EXISTS json_null_key; \
+             CREATE TABLE json_null_key (id BIGSERIAL PRIMARY KEY, meta JSONB NOT NULL); \
+             INSERT INTO json_null_key (meta) VALUES ('{\"null\": \"x\"}'), ('{\"other\": 1}')",
+        )
+        .unwrap();
+    let rows = pg
+        .select(&QueryBuilder::table("json_null_key").where_json(
+            "meta",
+            "$.null",
+            "=",
+            Value::Text("x".into()),
+        ))
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+}
+
+#[test]
+fn count_honours_group_by_and_distinct() {
+    let Some(pg) = db() else {
+        eprintln!("skipping: SUTEGI_PG_TEST_URL not set");
+        return;
+    };
+    pg.pool()
+        .batch(
+            "DROP TABLE IF EXISTS count_groups; \
+             CREATE TABLE count_groups (id BIGSERIAL PRIMARY KEY, owner TEXT NOT NULL); \
+             INSERT INTO count_groups (owner) VALUES ('a'), ('a'), ('b')",
+        )
+        .unwrap();
+    let grouped = QueryBuilder::table("count_groups")
+        .select(&["owner"])
+        .group_by(&["owner"]);
+    assert_eq!(pg.count(&grouped).unwrap(), 2);
+    let distinct = QueryBuilder::table("count_groups")
+        .select(&["owner"])
+        .distinct();
+    assert_eq!(pg.count(&distinct).unwrap(), 2);
+}
