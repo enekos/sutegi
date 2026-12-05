@@ -48,15 +48,19 @@
 //! still conflict on `position`); plenty for a typical app, and the honest
 //! trade against gap-scanning complexity.
 //!
-//! A projection handler that keeps failing halts its projection (the batch
-//! rolls back and is retried each poll) — deliberate, because ordered
-//! processing cannot skip an event. Fix the handler; the checkpoint hasn't
-//! moved.
+//! A projection handler that keeps failing halts its projection — deliberate,
+//! because ordered processing cannot skip an event. The batch rolls back and
+//! is retried each poll; after [`Projections::park_after`] consecutive
+//! failures the projection **parks** instead of retrying forever, with the
+//! error on its checkpoint row ([`Projections::status`], `EventStore::stats`).
+//! Fix the handler, then [`Projections::resume`]; the checkpoint hasn't moved.
 
 mod projection;
 mod store;
 
-pub use projection::{ProjectionFn, ProjectionWorkers, Projections};
+pub use projection::{
+    DEFAULT_PARK_AFTER, ProjectionFn, ProjectionStatus, ProjectionWorkers, Projections,
+};
 pub use store::{EventError, EventStore, Expected, NewEvent, StoredEvent, append_tx, event};
 
 /// Current state folded from a stream: start at `Default`, [`apply`]
