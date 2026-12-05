@@ -312,14 +312,21 @@ pub struct Limits {
     pub max_body: usize,
     /// Reject requests whose headers exceed this many bytes (HTTP 413).
     pub max_header_bytes: usize,
-    /// Per-socket read/write timeout (slowloris protection). Default 30s.
+    /// Per-socket read/write timeout: the longest a single stalled recv or
+    /// send may block. Reads are additionally capped by the request deadline
+    /// (`header_timeout`), so this never extends it. Default 30s.
     pub timeout: Option<Duration>,
     /// Wall-clock deadline for reading one whole request (request line +
-    /// headers + body). Unlike `timeout`, which only bounds a single stalled
-    /// recv, this bounds the *total* time a client may take to deliver a
-    /// request, so a peer dripping one byte per interval can't pin a worker
-    /// indefinitely (slowloris, CWE-400). Default 15s.
+    /// headers + body), counted from its first byte. Every socket read is
+    /// armed with the time left until this deadline, so it holds even while a
+    /// recv is blocked: a peer that stalls mid-request or drips one byte per
+    /// interval gets `408` at the deadline (slowloris, CWE-400). Default 15s.
     pub header_timeout: Duration,
+    /// How long a freshly accepted connection may stay silent before its
+    /// first request starts. An idle socket pins a worker thread in the
+    /// blocking model, so a handful of silent connections would otherwise
+    /// starve the pool; the worker hangs up quietly. Default 5s.
+    pub first_byte_timeout: Duration,
     /// How long a kept-alive connection may sit idle between requests before
     /// the worker hangs up. Deliberately much shorter than `timeout`: in the
     /// blocking thread-per-connection model an idle keep-alive connection
@@ -328,6 +335,11 @@ pub struct Limits {
     /// Maximum number of requests served over one connection before the
     /// server closes it (resource-pinning bound). Default 100.
     pub keep_alive_max: usize,
+    /// Total lifetime of one connection: no new request starts on it after
+    /// this, so a client trickling cheap requests just inside
+    /// `keep_alive_idle` cannot hold a worker for `keep_alive_max` intervals.
+    /// Default 60s.
+    pub max_connection_age: Duration,
     /// Accepted connections allowed to wait for a free worker. When the
     /// queue is full the accept loop blocks, so excess clients wait in the
     /// kernel's listen backlog instead of in this process's memory.
@@ -342,8 +354,10 @@ impl Default for Limits {
             max_header_bytes: 64 * 1024,
             timeout: Some(Duration::from_secs(30)),
             header_timeout: Duration::from_secs(15),
+            first_byte_timeout: Duration::from_secs(5),
             keep_alive_idle: Duration::from_secs(5),
             keep_alive_max: 100,
+            max_connection_age: Duration::from_secs(60),
             max_pending: DEFAULT_MAX_PENDING,
         }
     }
@@ -387,6 +401,8 @@ enum Line {
 /// check runs after every chunk, so a client feeding one byte (or one whole
 /// line) per interval is cut off with [`Line::Timeout`] once the deadline
 /// passes, rather than pinning the worker under the per-recv timeout forever.
+/// A read that times out (the server arms each socket read with the time left
+/// until the deadline, see [`DeadlineStream`]) is a [`Line::Timeout`] too.
 fn read_line_capped<R: BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
@@ -398,6 +414,7 @@ fn read_line_capped<R: BufRead>(
         let chunk = match reader.fill_buf() {
             Ok(c) => c,
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(ref e) if is_timeout(e) => return Ok(Line::Timeout),
             Err(e) => return Err(e),
         };
         if chunk.is_empty() {
@@ -499,20 +516,16 @@ fn parse_head_impl<R: BufRead>(
         Line::Timeout => return Ok(Some(Incoming::Reject { status: 408 })),
         Line::Read(_) => {}
     }
+    let mut header_bytes = buf.len();
     // Parse the request line into owned pieces before `buf` is reused below.
-    let (method, path, query, version, mut header_bytes) = {
-        let req_line = decode_line(&buf)?;
-        let header_bytes = req_line.len();
-        let mut parts = req_line.split_whitespace();
-        let method = Method::parse(parts.next().unwrap_or(""));
-        let target = parts.next().unwrap_or("/");
-        let version = parts.next().unwrap_or("HTTP/1.1").to_string();
-        let (path, query) = match target.split_once('?') {
-            Some((p, q)) => (p.to_string(), q.to_string()),
-            None => (target.to_string(), String::new()),
-        };
-        (method, path, query, version, header_bytes)
+    let (method, path, query, version) = match parse_request_line(&buf) {
+        Ok(parts) => parts,
+        Err(status) => return Ok(Some(Incoming::Reject { status })),
     };
+    // HTTP/1.1 requires exactly one Host (RFC 9112 §3.2); two differing hosts
+    // are a routing differential with whatever sits in front of us.
+    let needs_host = version == "HTTP/1.1";
+    let mut hosts = 0usize;
 
     let mut headers = Vec::with_capacity(8);
     // `None` until a Content-Length is seen, so a second, differing value can
@@ -554,6 +567,9 @@ fn parse_head_impl<R: BufRead>(
         if k.eq_ignore_ascii_case("transfer-encoding") {
             return Ok(Some(Incoming::Reject { status: 501 }));
         }
+        if k.eq_ignore_ascii_case("host") {
+            hosts += 1;
+        }
         // Content-Length must be exactly 1*DIGIT that fits in usize, and
         // consistent if repeated. A malformed or conflicting value used to
         // coerce to 0, desynchronizing body framing (CWE-444) — reject it.
@@ -570,6 +586,9 @@ fn parse_head_impl<R: BufRead>(
             }
         }
         headers.push((k.to_string(), v.to_string()));
+    }
+    if hosts > 1 || (needs_host && hosts == 0) {
+        return Ok(Some(Incoming::Reject { status: 400 }));
     }
 
     Ok(Some(Incoming::Request(Request {
@@ -624,6 +643,7 @@ fn read_buffered_body<R: Read>(
             }
             Ok(n) => filled += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(ref e) if is_timeout(e) => return Ok(Some(Incoming::Reject { status: 408 })),
             Err(e) => return Err(e),
         }
         if filled < content_length && Instant::now() > deadline {
@@ -631,6 +651,58 @@ fn read_buffered_body<R: Read>(
         }
     }
     Ok(None)
+}
+
+/// Split a request line into `(method, path, query, version)`. Strict on
+/// purpose (RFC 9112 §3): exactly `method SP target SP HTTP/1.x CRLF` with
+/// single spaces, a `token` method and a visible-ASCII target. Splitting on
+/// "any whitespace" (tabs, VT, NBSP) or defaulting a missing target is a
+/// parse some proxy in front of us disagrees with (CWE-444). Errors carry the
+/// status to answer with: `400` for a malformed line, `505` for a well-formed
+/// but unsupported HTTP version.
+fn parse_request_line(buf: &[u8]) -> Result<(Method, String, String, String), u16> {
+    let raw = buf.strip_suffix(b"\r\n").ok_or(400u16)?;
+    let mut parts = raw.split(|&b| b == b' ');
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(400);
+    };
+    if method.is_empty()
+        || !method.iter().copied().all(is_tchar)
+        || target.is_empty()
+        || !target.iter().all(u8::is_ascii_graphic)
+    {
+        return Err(400);
+    }
+    let version = match version {
+        b"HTTP/1.1" => "HTTP/1.1",
+        b"HTTP/1.0" => "HTTP/1.0",
+        [b'H', b'T', b'T', b'P', b'/', major, b'.', minor]
+            if major.is_ascii_digit() && minor.is_ascii_digit() =>
+        {
+            return Err(505);
+        }
+        _ => return Err(400),
+    };
+    // Every byte checked above is ASCII, so these conversions cannot fail.
+    let method = std::str::from_utf8(method).map_err(|_| 400u16)?;
+    let target = std::str::from_utf8(target).map_err(|_| 400u16)?;
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    Ok((
+        Method::parse(method),
+        path.to_string(),
+        query.to_string(),
+        version.to_string(),
+    ))
+}
+
+/// A recv that hit its socket timeout (`EAGAIN` on Unix, `ETIMEDOUT` elsewhere).
+fn is_timeout(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
 }
 
 /// RFC 9110 `tchar`: the bytes allowed in a header field name (`token`).
@@ -865,14 +937,20 @@ pub fn status_reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        417 => "Expectation Failed",
         422 => "Unprocessable Entity",
         429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
         // Fall back to a class-appropriate phrase rather than a misleading "OK".
         s if (100..200).contains(&s) => "Informational",
         s if (200..300).contains(&s) => "OK",
@@ -1077,38 +1155,107 @@ impl Drop for SocketGuard {
     }
 }
 
+/// The read half of a connection, with every recv armed against a wall-clock
+/// deadline. A blocking `recv` only honours `SO_RCVTIMEO`, so a deadline that
+/// is merely checked *after* a read returns never fires while the peer sends
+/// nothing at all: the worker sits out the full per-recv timeout instead.
+/// Arming each read with `min(recv, time left)` makes the deadline real.
+struct DeadlineStream {
+    stream: TcpStream,
+    /// Upper bound for one recv ([`Limits::timeout`]).
+    recv: Option<Duration>,
+    /// `None` hands timeout control to someone else (a streaming upload body
+    /// arms the socket with its own budget).
+    deadline: Option<Instant>,
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "connection deadline exceeded",
+                ));
+            }
+            let wait = self.recv.map_or(left, |recv| recv.min(left));
+            // `set_read_timeout(Some(ZERO))` is an error; a 1 ms floor is not.
+            self.stream
+                .set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+        }
+        self.stream.read(buf)
+    }
+}
+
+/// Wait until the next request's first byte is buffered, for at most until
+/// `deadline`. `false` means hang up quietly: the peer closed, or stayed
+/// silent past its idle budget (nothing was asked, so nothing is answered).
+fn await_request(reader: &mut BufReader<DeadlineStream>, deadline: Instant) -> io::Result<bool> {
+    reader.get_mut().deadline = Some(deadline);
+    loop {
+        match reader.fill_buf() {
+            Ok(chunk) => return Ok(!chunk.is_empty()),
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(ref e) if is_timeout(e) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Statuses after which the connection is closed even if the client asked to
+/// keep it: each says the peer is slow, oversized or over its quota, and
+/// keeping the socket open would let it keep pinning this worker.
+fn closes_connection(status: u16) -> bool {
+    matches!(status, 408 | 413 | 429 | 431)
+}
+
 fn handle_connection<H>(stream: TcpStream, handler: &H, limits: &Limits) -> io::Result<()>
 where
     H: Service,
 {
-    // Slowloris protection: bound how long a slow client can hold this worker.
+    // Reads are armed per recv by `DeadlineStream`; writes keep a plain
+    // per-send timeout.
     if let Some(t) = limits.timeout {
-        let _ = stream.set_read_timeout(Some(t));
         let _ = stream.set_write_timeout(Some(t));
     }
     let peer = stream.peer_addr().ok().map(|a| a.to_string());
-    let mut reader = BufReader::new(stream.try_clone()?);
+    let retire_at = lifecycle::deadline_after(limits.max_connection_age);
+    let mut reader = BufReader::new(DeadlineStream {
+        stream: stream.try_clone()?,
+        recv: limits.timeout,
+        deadline: None,
+    });
     let mut writer = stream;
 
     // HTTP/1.1 keep-alive: serve requests off this connection until the
     // client hangs up, asks to close, streams (close-framed), idles past
-    // `keep_alive_idle`, or hits the per-connection request cap.
+    // its idle budget, or hits the per-connection request cap or age.
     for served in 0..limits.keep_alive_max.max(1) {
-        if served == 1 {
-            // Between requests an open connection pins this worker thread, so
-            // wait for the next request under the (much shorter) idle timeout.
-            let _ = writer.set_read_timeout(Some(limits.keep_alive_idle));
+        // An open connection pins this worker, so the wait for a request's
+        // first byte gets its own short budget, never past the connection's
+        // retirement.
+        let idle = if served == 0 {
+            limits.first_byte_timeout
+        } else {
+            limits.keep_alive_idle
+        };
+        if !await_request(&mut reader, lifecycle::deadline_after(idle).min(retire_at))? {
+            return Ok(());
         }
-        // Wall-clock deadline for this whole request (line + headers + body).
-        // The per-op read timeout above only bounds a single stalled recv; a
-        // client dripping one byte per interval would otherwise pin this worker
-        // forever (slowloris, CWE-400). Recomputed per request.
-        let deadline = Instant::now() + limits.header_timeout;
+        // Wall-clock deadline for this whole request (line + headers + body),
+        // from its first byte. `DeadlineStream` arms each recv with the time
+        // left, so a stalled or dripping client gets 408 at the deadline
+        // instead of pinning this worker (slowloris, CWE-400).
+        let deadline = lifecycle::deadline_after(limits.header_timeout);
+        reader.get_mut().deadline = Some(deadline);
         // Deadline is fresh from `now`, so skip the redundant up-front guard.
         match parse_head_impl(&mut reader, limits, deadline) {
             Ok(Some(Incoming::Request(mut req))) => {
                 req.peer = peer.clone();
                 if let Some(upload) = handler.upload_limits(&req) {
+                    // The upload body arms the socket with its own budget.
+                    reader.get_mut().deadline = None;
                     let Some(length) = req.header("content-length").and_then(parse_content_length)
                     else {
                         return write_response(&mut writer, Response::new(411), false);
@@ -1176,7 +1323,9 @@ where
                 let persist = keep
                     && !resp.is_stream()
                     && !asks_close(&resp)
-                    && served + 1 < limits.keep_alive_max;
+                    && !closes_connection(resp.status)
+                    && served + 1 < limits.keep_alive_max
+                    && Instant::now() < retire_at;
                 // HEAD: emit exactly the headers a GET would (incl. its
                 // Content-Length), but never the body bytes.
                 write_head_and_body(&mut writer, resp, persist, is_head)?;
@@ -1208,16 +1357,6 @@ where
             }
             // Peer closed between requests: a normal keep-alive hang-up.
             Ok(None) => return Ok(()),
-            // Idle timeout while waiting for the next request: hang up quietly.
-            Err(e)
-                if served > 0
-                    && matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-            {
-                return Ok(());
-            }
             Err(e) => return Err(e),
         }
     }
@@ -1429,7 +1568,7 @@ mod tests {
 
     #[test]
     fn rejects_oversized_body() {
-        let raw = "POST / HTTP/1.1\r\nContent-Length: 5000\r\n\r\n";
+        let raw = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\n";
         let mut reader = BufReader::new(raw.as_bytes());
         let limits = Limits {
             max_body: 100,
@@ -1443,7 +1582,7 @@ mod tests {
 
     #[test]
     fn request_content_type_and_cookies() {
-        let raw = "GET / HTTP/1.1\r\nContent-Type: application/json\r\nCookie: sid=abc; theme=dark\r\n\r\n";
+        let raw = "GET / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nCookie: sid=abc; theme=dark\r\n\r\n";
         let mut reader = BufReader::new(raw.as_bytes());
         let req = match parse_request(&mut reader, &Limits::default())
             .unwrap()
@@ -1995,22 +2134,40 @@ mod tests {
         // accepting any of them leniently is a request-smuggling differential
         // (CWE-444), so all must be refused with 400.
         let cases: &[(&str, &[u8])] = &[
-            ("obs-fold", b"GET / HTTP/1.1\r\nX-A: 1\r\n folded\r\n\r\n"),
+            (
+                "obs-fold",
+                b"GET / HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n folded\r\n\r\n",
+            ),
             (
                 "obs-fold tab",
-                b"GET / HTTP/1.1\r\nX-A: 1\r\n\tfolded\r\n\r\n",
+                b"GET / HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n\tfolded\r\n\r\n",
             ),
             (
                 "space before colon",
-                b"GET / HTTP/1.1\r\nContent-Length : 5\r\n\r\nhello",
+                b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\nhello",
             ),
-            ("no colon", b"GET / HTTP/1.1\r\nnot a header\r\n\r\n"),
-            ("empty name", b"GET / HTTP/1.1\r\n: v\r\n\r\n"),
-            ("non-token name", b"GET / HTTP/1.1\r\nX(A): v\r\n\r\n"),
-            ("bare CR", b"GET / HTTP/1.1\r\nX-A: 1\rX-B: 2\r\n\r\n"),
-            ("NUL in value", b"GET / HTTP/1.1\r\nX-A: 1\x002\r\n\r\n"),
-            ("bare LF line", b"GET / HTTP/1.1\r\nX-A: 1\nX-B: 2\r\n\r\n"),
-            ("bare LF end", b"GET / HTTP/1.1\r\nX-A: 1\r\n\n"),
+            (
+                "no colon",
+                b"GET / HTTP/1.1\r\nHost: x\r\nnot a header\r\n\r\n",
+            ),
+            ("empty name", b"GET / HTTP/1.1\r\nHost: x\r\n: v\r\n\r\n"),
+            (
+                "non-token name",
+                b"GET / HTTP/1.1\r\nHost: x\r\nX(A): v\r\n\r\n",
+            ),
+            (
+                "bare CR",
+                b"GET / HTTP/1.1\r\nHost: x\r\nX-A: 1\rX-B: 2\r\n\r\n",
+            ),
+            (
+                "NUL in value",
+                b"GET / HTTP/1.1\r\nHost: x\r\nX-A: 1\x002\r\n\r\n",
+            ),
+            (
+                "bare LF line",
+                b"GET / HTTP/1.1\r\nHost: x\r\nX-A: 1\nX-B: 2\r\n\r\n",
+            ),
+            ("bare LF end", b"GET / HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n\n"),
         ];
         for (name, raw) in cases {
             let mut reader = BufReader::new(*raw);
@@ -2020,7 +2177,7 @@ mod tests {
             }
         }
         // Tab OWS around a well-formed value is still accepted and trimmed.
-        let raw = b"GET / HTTP/1.1\r\nX-A:\t v \t\r\n\r\n";
+        let raw = b"GET / HTTP/1.1\r\nHost: x\r\nX-A:\t v \t\r\n\r\n";
         match parse_request(&mut BufReader::new(&raw[..]), &Limits::default()).unwrap() {
             Some(Incoming::Request(r)) => assert_eq!(r.header("x-a"), Some("v")),
             _ => panic!("a well-formed header with tab OWS must parse"),
@@ -2195,6 +2352,193 @@ mod tests {
             "HEAD response must have an empty body: {s}"
         );
 
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap().unwrap();
+    }
+
+    /// Boot `serve_until` on `addr` and wait for the listener.
+    fn boot(
+        addr: &'static str,
+        limits: Limits,
+        handler: impl Fn(Request) -> Response + Send + Sync + 'static,
+    ) -> (Arc<AtomicBool>, thread::JoinHandle<io::Result<()>>) {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shutdown);
+        let server = thread::spawn(move || serve_until(addr, 2, limits, handler, flag));
+        for _ in 0..100 {
+            if TcpStream::connect(addr).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        (shutdown, server)
+    }
+
+    /// Read until the server closes, failing (not hanging) after `limit`.
+    fn read_until_close(stream: &mut TcpStream, limit: Duration) -> String {
+        use std::io::Read;
+        stream.set_read_timeout(Some(limit)).unwrap();
+        let mut buf = Vec::new();
+        stream
+            .read_to_end(&mut buf)
+            .expect("server must close the connection, not leave it open");
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[test]
+    fn stalled_request_is_cut_at_the_deadline_not_the_recv_timeout() {
+        // Half a request, then silence. The recv timeout is 30 s; the
+        // request deadline (400 ms) must cut it off, not the next byte.
+        let limits = Limits {
+            header_timeout: Duration::from_millis(400),
+            ..Limits::default()
+        };
+        let (shutdown, server) = boot("127.0.0.1:18467", limits, |_req| Response::new(200));
+        let mut stream = TcpStream::connect("127.0.0.1:18467").unwrap();
+        let started = Instant::now();
+        stream.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n").unwrap();
+        let s = read_until_close(&mut stream, Duration::from_secs(5));
+        assert!(s.starts_with("HTTP/1.1 408 "), "got: {s}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn abuse_statuses_close_a_keep_alive_connection() {
+        // A 429 that keeps the connection alive lets the limited client keep
+        // pinning the worker; the server must hang up after it.
+        let (shutdown, server) = boot("127.0.0.1:18468", Limits::default(), |_req| {
+            Response::new(429).with_body("slow down")
+        });
+        let mut stream = TcpStream::connect("127.0.0.1:18468").unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        let s = read_until_close(&mut stream, Duration::from_secs(3));
+        assert!(s.starts_with("HTTP/1.1 429 "), "got: {s}");
+        assert!(s.contains("connection: close\r\n"), "got: {s}");
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap().unwrap();
+    }
+
+    fn parse_status(raw: &[u8]) -> Result<Request, u16> {
+        match parse_request(&mut BufReader::new(raw), &Limits::default()) {
+            Ok(Some(Incoming::Request(r))) => Ok(r),
+            Ok(Some(Incoming::Reject { status })) => Err(status),
+            Ok(Some(Incoming::TooLarge)) => Err(413),
+            Ok(None) => Err(0),
+            Err(_) => Err(1),
+        }
+    }
+
+    #[test]
+    fn request_line_is_exactly_method_sp_target_sp_version_crlf() {
+        let cases: &[(&str, &[u8], u16)] = &[
+            ("double space", b"GET  / HTTP/1.1\r\nHost: x\r\n\r\n", 400),
+            ("trailing space", b"GET / HTTP/1.1 \r\nHost: x\r\n\r\n", 400),
+            ("tab separator", b"GET\t/ HTTP/1.1\r\nHost: x\r\n\r\n", 400),
+            ("VT separator", b"GET\x0b/ HTTP/1.1\r\nHost: x\r\n\r\n", 400),
+            (
+                "NBSP separator",
+                "GET\u{a0}/ HTTP/1.1\r\nHost: x\r\n\r\n".as_bytes(),
+                400,
+            ),
+            ("missing target", b"GET HTTP/1.1\r\nHost: x\r\n\r\n", 400),
+            ("extra token", b"GET / x HTTP/1.1\r\nHost: x\r\n\r\n", 400),
+            ("bare LF", b"GET / HTTP/1.1\nHost: x\r\n\r\n", 400),
+            ("not a version", b"GET / FOO/1.1\r\nHost: x\r\n\r\n", 400),
+            (
+                "unsupported version",
+                b"GET / HTTP/2.0\r\nHost: x\r\n\r\n",
+                505,
+            ),
+            ("empty method", b" / HTTP/1.1\r\nHost: x\r\n\r\n", 400),
+        ];
+        for (name, raw, status) in cases {
+            assert_eq!(parse_status(raw).err(), Some(*status), "{name}");
+        }
+        let ok = parse_status(b"OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        assert_eq!((ok.method, ok.path.as_str()), (Method::Options, "*"));
+    }
+
+    #[test]
+    fn http11_requires_exactly_one_host() {
+        assert_eq!(parse_status(b"GET / HTTP/1.1\r\n\r\n").err(), Some(400));
+        assert_eq!(
+            parse_status(b"GET / HTTP/1.1\r\nHost: a\r\nhost: b\r\n\r\n").err(),
+            Some(400)
+        );
+        assert!(parse_status(b"GET / HTTP/1.1\r\nHost:\r\n\r\n").is_ok());
+        // HTTP/1.0 predates Host; it stays optional there.
+        assert!(parse_status(b"GET / HTTP/1.0\r\n\r\n").is_ok());
+    }
+
+    #[test]
+    fn silent_connections_release_workers_at_first_byte_timeout() {
+        // Both workers pinned by connections that never send a byte: the
+        // 30 s recv timeout must not decide when the pool is free again.
+        let limits = Limits {
+            first_byte_timeout: Duration::from_millis(300),
+            ..Limits::default()
+        };
+        let addr = "127.0.0.1:18469";
+        let (shutdown, server) = boot(addr, limits, |_req| Response::new(200).with_body("ok"));
+        let started = Instant::now();
+        let mut silent: Vec<TcpStream> =
+            (0..2).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        let mut real = TcpStream::connect(addr).unwrap();
+        real.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let s = read_until_close(&mut real, Duration::from_secs(5));
+        assert!(s.starts_with("HTTP/1.1 200 "), "got: {s}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        for idle in &mut silent {
+            assert_eq!(read_until_close(idle, Duration::from_secs(2)), "");
+        }
+        shutdown.store(true, Ordering::Relaxed);
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn connection_age_retires_a_keep_alive_drip() {
+        // Cheap requests just inside the idle timeout would otherwise hold
+        // the worker for keep_alive_max intervals.
+        use std::io::Read;
+        let limits = Limits {
+            max_connection_age: Duration::from_millis(300),
+            ..Limits::default()
+        };
+        let addr = "127.0.0.1:18465";
+        let (shutdown, server) = boot(addr, limits, |_req| Response::new(200).with_body("ok"));
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let started = Instant::now();
+        let mut served = 0;
+        let closed = loop {
+            if served == 20
+                || stream
+                    .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                    .is_err()
+            {
+                break false;
+            }
+            let mut buf = [0u8; 512];
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break true,
+                Ok(n) => {
+                    served += 1;
+                    if String::from_utf8_lossy(&buf[..n]).contains("connection: close") {
+                        break true;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        assert!(closed, "connection outlived max_connection_age");
+        assert!(served >= 1 && started.elapsed() < Duration::from_secs(2));
         shutdown.store(true, Ordering::Relaxed);
         server.join().unwrap().unwrap();
     }

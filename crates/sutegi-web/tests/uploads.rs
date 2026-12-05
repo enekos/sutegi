@@ -77,22 +77,25 @@ fn authorization_and_size_checks_run_before_body_reads() {
     let server = Server::start(app(UploadLimits::default()));
     for (head, status) in [
         (
-            "POST /recording HTTP/1.1\r\nContent-Length: 209715200\r\n\r\n",
+            "POST /recording HTTP/1.1\r\nHost: x\r\nContent-Length: 209715200\r\n\r\n",
             403,
         ),
         (
-            "POST /recording HTTP/1.1\r\nAuthorization: Bearer test\r\nContent-Length: 209715201\r\n\r\n",
+            "POST /recording HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer test\r\nContent-Length: 209715201\r\n\r\n",
             413,
         ),
         (
-            "POST /recording HTTP/1.1\r\nAuthorization: Bearer test\r\n\r\n",
+            "POST /recording HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer test\r\n\r\n",
             411,
         ),
         (
-            "POST /recording HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "POST /recording HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n",
             501,
         ),
-        ("POST /plain HTTP/1.1\r\nContent-Length: 17\r\n\r\n", 413),
+        (
+            "POST /plain HTTP/1.1\r\nHost: x\r\nContent-Length: 17\r\n\r\n",
+            413,
+        ),
     ] {
         let mut stream = server.connect();
         stream.write_all(head.as_bytes()).unwrap();
@@ -106,7 +109,7 @@ fn streams_200_mib_without_populating_request_body() {
     let mut stream = server.connect();
     write!(
         stream,
-        "POST /recording HTTP/1.1\r\nAuthorization: Bearer test\r\nContent-Length: {}\r\n\r\n",
+        "POST /recording HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer test\r\nContent-Length: {}\r\n\r\n",
         200 * 1024 * 1024
     )
     .unwrap();
@@ -127,11 +130,11 @@ fn interrupted_and_stalled_uploads_cannot_report_success() {
         ..Default::default()
     }));
     let mut partial = server.connect();
-    partial.write_all(b"POST /recording HTTP/1.1\r\nAuthorization: Bearer test\r\nContent-Length: 10\r\n\r\nshort").unwrap();
+    partial.write_all(b"POST /recording HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer test\r\nContent-Length: 10\r\n\r\nshort").unwrap();
     partial.shutdown(Shutdown::Write).unwrap();
     assert!(reply(&mut partial).starts_with("HTTP/1.1 400"));
     let mut stalled = server.connect();
-    stalled.write_all(b"POST /recording HTTP/1.1\r\nAuthorization: Bearer test\r\nContent-Length: 10\r\n\r\nx").unwrap();
+    stalled.write_all(b"POST /recording HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer test\r\nContent-Length: 10\r\n\r\nx").unwrap();
     assert!(reply(&mut stalled).starts_with("HTTP/1.1 408"));
 }
 
@@ -139,11 +142,11 @@ fn interrupted_and_stalled_uploads_cannot_report_success() {
 fn draining_fails_readiness_and_deadline_interrupts_an_upload() {
     let server = Server::start(app(UploadLimits::default()));
     let mut stalled = server.connect();
-    stalled.write_all(b"POST /recording HTTP/1.1\r\nAuthorization: Bearer test\r\nContent-Length: 100\r\n\r\nx").unwrap();
+    stalled.write_all(b"POST /recording HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer test\r\nContent-Length: 100\r\n\r\nx").unwrap();
     server.lifecycle.drain(Duration::from_millis(100));
     let mut probe = server.connect();
     probe
-        .write_all(b"GET /__ready HTTP/1.1\r\nConnection: close\r\n\r\n")
+        .write_all(b"GET /__ready HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         .unwrap();
     assert!(reply(&mut probe).starts_with("HTTP/1.1 503"));
     let started = Instant::now();
