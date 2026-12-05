@@ -8,13 +8,17 @@
 //! curl -c /tmp/cj -X POST localhost:8080/login    -d '{"email":"root@example.com","password":"password1","remember":true}'
 //! curl -b /tmp/cj -c /tmp/cj localhost:8080/me      # revives from the remember cookie if the session lapsed
 //! curl -b /tmp/cj localhost:8080/admin/users        # first user is admin
-//! curl -b /tmp/cj -X POST localhost:8080/tokens -d '{"name":"my-agent"}'
+//! curl -b /tmp/cj -X POST localhost:8080/tokens -d '{"name":"my-agent","ttl_secs":86400}'
 //! curl -H "Authorization: Bearer stg_…" localhost:8080/api/whoami
-//! curl -b /tmp/cj -X POST localhost:8080/logout     # kills session + remember token
+//! curl -b /tmp/cj -X POST localhost:8080/logout     # revokes this session server-side + remember token
+//! curl -b /tmp/cj -X POST localhost:8080/logout-everywhere  # every device's session + remember token
 //! curl "localhost:8080/verify-email?token=…"        # from the emailed link
 //! curl -X POST localhost:8080/forgot-password -d '{"email":"root@example.com"}'
 //! curl -X POST localhost:8080/reset-password -d '{"token":"…","password":"newpass99"}'
 //! ```
+//!
+//! A password reset logs the account out everywhere and revokes its API
+//! tokens (the token store is attached to `Auth`).
 //!
 //! The **first registered user becomes `admin`** (bootstrap convention);
 //! everyone after is a plain `user`. Login attempts are throttled per
@@ -50,10 +54,15 @@ fn main() -> std::io::Result<()> {
     let secret = session_secret(|k| std::env::var(k).ok())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     // `.insecure()` drops the cookies' `Secure` flag for local http:// dev.
-    let auth =
-        Arc::new(Auth::new(users, Sessions::new(secret.as_bytes()).insecure()).remember(remember));
+    // Attaching the token store lets a password reset revoke API tokens.
+    let auth = Arc::new(
+        Auth::new(users, Sessions::new(secret.as_bytes()).insecure())
+            .remember(remember)
+            .tokens(Tokens::clone(&tokens)),
+    );
 
-    let (a_reg, a_login, a_logout, a_me, a_tok) = (
+    let (a_reg, a_login, a_logout, a_everywhere, a_me, a_tok) = (
+        auth.clone(),
         auth.clone(),
         auth.clone(),
         auth.clone(),
@@ -102,7 +111,7 @@ fn main() -> std::io::Result<()> {
                     .register_with(email, password, name, role)
                     .map_err(Error::unprocessable)?;
                 m_reg.send_verification(&user)?; // log driver prints the link
-                Ok::<_, Error>(a_reg.login(c.req, &user, json(201, &user.to_json())))
+                Ok::<_, Error>(a_reg.login(c.req, &user, json(201, &user.to_json()))?)
             },
         )
         .post(
@@ -145,7 +154,7 @@ fn main() -> std::io::Result<()> {
                         Ok::<_, Error>(if remember {
                             a_login.login_remembered(c.req, &user, resp)?
                         } else {
-                            a_login.login(c.req, &user, resp)
+                            a_login.login(c.req, &user, resp)?
                         })
                     }
                     // The failed attempt is already counted by `attempt`.
@@ -155,11 +164,23 @@ fn main() -> std::io::Result<()> {
         )
         .post(
             "/logout",
-            "Log out: expires the session cookie and revokes the remember token.",
+            "Log out this device: revokes the session server-side and the remember token.",
             move |c| {
                 Ok::<_, Error>(
-                    a_logout
-                        .logout_from(c.req, json(200, &Json::obj(vec![("ok", Json::Bool(true))]))),
+                    a_logout.logout(c.req, json(200, &Json::obj(vec![("ok", Json::Bool(true))]))),
+                )
+            },
+        )
+        .post(
+            "/logout-everywhere",
+            "Log out every device (sessions + remember tokens; API tokens stay).",
+            move |c| {
+                let Some(id) = a_everywhere.user_id(c.req)? else {
+                    return Err(Error::unauthorized("unauthenticated"));
+                };
+                a_everywhere.logout_everywhere(id)?;
+                Ok::<_, Error>(
+                    a_everywhere.logout(c.req, json(200, &Json::obj(vec![("ok", Json::Bool(true))]))),
                 )
             },
         )
@@ -176,18 +197,17 @@ fn main() -> std::io::Result<()> {
         )
         .post(
             "/tokens",
-            "Mint an API token for the logged-in user (plaintext shown once).",
+            "Mint an API token for the logged-in user (plaintext shown once; optional \"ttl_secs\").",
             move |c| {
                 let Some(user) = a_tok.current(c.req)? else {
                     return Err(Error::unauthorized("unauthenticated"));
                 };
-                let name = c
-                    .json()?
-                    .get("name")
-                    .and_then(Json::as_str)
-                    .unwrap_or("api")
-                    .to_string();
-                let (plaintext, rec) = tok_issue.issue(user.id, &name)?;
+                let body = c.json()?;
+                let name = body.get("name").and_then(Json::as_str).unwrap_or("api");
+                let (plaintext, rec) = match body.get("ttl_secs").and_then(Json::as_i64) {
+                    Some(ttl) => tok_issue.issue_expiring(user.id, name, ttl)?,
+                    None => tok_issue.issue(user.id, name)?,
+                };
                 Ok::<_, Error>(json(
                     201,
                     &Json::obj(vec![
@@ -221,19 +241,20 @@ fn main() -> std::io::Result<()> {
                     .and_then(Json::as_str)
                     .unwrap_or("")
                     .to_string();
+                // Same work and the same 200 whether or not the account
+                // exists; delivery failures are logged, not surfaced.
                 m_forgot.send_password_reset(&a_forgot.users, &email)?;
-                // Always 200: no account enumeration.
                 Ok::<_, Error>(json(200, &Json::obj(vec![("ok", Json::Bool(true))])))
             },
         )
         .post(
             "/reset-password",
-            "Set a new password with a reset token.",
+            "Set a new password with a reset token (logs out everywhere, revokes API tokens).",
             move |c| {
                 let body = c.json()?;
                 let token = body.get("token").and_then(Json::as_str).unwrap_or("");
                 let password = body.get("password").and_then(Json::as_str).unwrap_or("");
-                match m_reset.reset_password(&a_reset.users, token, password)? {
+                match m_reset.reset_password(&a_reset, token, password)? {
                     Some(user) => Ok::<_, Error>(json(200, &user.to_json())),
                     None => Err(Error::unprocessable("invalid or expired link")),
                 }

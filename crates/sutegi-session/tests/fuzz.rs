@@ -1,7 +1,7 @@
 //! Adversarial coverage for signed-cookie tokens.
 //!
-//! `token`/`verify_token` are the HMAC sign/verify pair behind login cookies
-//! and CSRF-ish tokens. Verification runs on fully attacker-controlled input,
+//! `token`/`verify_token` are the HMAC sign/verify pair behind purpose-bound,
+//! expiring tokens. Verification runs on fully attacker-controlled input,
 //! so it must never panic, must round-trip its own output, and must reject any
 //! tampering (payload or signature).
 //!
@@ -31,8 +31,11 @@ fn token_round_trips_and_verify_never_panics() {
                 char::from_u32(c).unwrap_or('x')
             })
             .collect();
-        let tok = s.token(&value);
-        assert_eq!(s.verify_token(&tok).as_deref(), Some(value.as_str()));
+        let tok = s.token("fuzz", &value, 60);
+        assert_eq!(
+            s.verify_token("fuzz", &tok).as_deref(),
+            Some(value.as_str())
+        );
 
         // Arbitrary garbage must never panic and never verify.
         let glen = (splitmix(&mut seed) as usize) % 80;
@@ -42,14 +45,14 @@ fn token_round_trips_and_verify_never_panics() {
                 alphabet[(splitmix(&mut seed) as usize) % alphabet.len()] as char
             })
             .collect();
-        let _ = s.verify_token(&garbage); // Option, never panic
+        let _ = s.verify_token("fuzz", &garbage); // Option, never panic
     }
 }
 
 #[test]
 fn tampering_is_rejected() {
     let s = Sessions::new(b"key-0123456789abcdef0123456789abcd");
-    let tok = s.token("user=42;role=admin");
+    let tok = s.token("t", "user=42;role=admin", 60);
 
     // Flip a character in the payload half → must fail.
     let (hex, sig) = tok.split_once('.').unwrap();
@@ -58,12 +61,12 @@ fn tampering_is_rejected() {
         *c = if *c == 'a' { 'b' } else { 'a' };
     }
     let tampered = format!("{}.{}", bad_hex.into_iter().collect::<String>(), sig);
-    assert_eq!(s.verify_token(&tampered), None);
+    assert_eq!(s.verify_token("t", &tampered), None);
 
     // Truncated signature → must fail.
-    assert_eq!(s.verify_token(&format!("{hex}.deadbeef")), None);
+    assert_eq!(s.verify_token("t", &format!("{hex}.deadbeef")), None);
 
     // A token minted with a different key must not verify here.
     let other = Sessions::new(b"different-key-0123456789abcdef0123");
-    assert_eq!(s.verify_token(&other.token("x")), None);
+    assert_eq!(s.verify_token("t", &other.token("t", "x", 60)), None);
 }

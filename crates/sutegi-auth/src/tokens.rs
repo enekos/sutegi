@@ -6,7 +6,10 @@
 //! - only its SHA-256 lands in the database, so a leaked table leaks no
 //!   credentials;
 //! - [`Tokens::verify`] maps a presented token back to its user id, and
-//!   [`crate::require_token`] guards routes with it.
+//!   [`crate::require_token`] guards routes with it;
+//! - tokens can expire ([`Tokens::issue_expiring`]), and a **password reset
+//!   revokes them all** when the store is attached via
+//!   [`crate::Auth::tokens`].
 
 use crate::users::now_secs;
 use sutegi_crypto::{hex, random_bytes, sha256};
@@ -43,7 +46,10 @@ impl ApiToken {
     }
 }
 
-/// The token store, over any ORM [`Backend`].
+/// The token store, over any ORM [`Backend`]. Cheap to clone when the
+/// backend is (the pooled `Db`/`Pg` handles are) — e.g. one copy attached to
+/// [`crate::Auth::tokens`] and one behind [`crate::require_token`].
+#[derive(Clone)]
 pub struct Tokens<B: Backend> {
     backend: B,
 }

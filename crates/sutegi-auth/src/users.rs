@@ -5,6 +5,11 @@
 //! leave this module**: [`User`] carries no hash, and `authenticate` burns
 //! comparable time on unknown emails so a missing account is not
 //! distinguishable from a wrong password by timing.
+//!
+//! Every user carries a **credential generation** (`auth_epoch`). Sessions,
+//! remember-me tokens and password-reset links are minted under the current
+//! generation and die the moment it advances — which every password change
+//! and [`Users::revoke_sessions`] does, atomically with the write.
 
 use crate::password::{DEFAULT_ITERATIONS, hash_password_with, needs_rehash, verify_password};
 use std::sync::OnceLock;
@@ -47,6 +52,16 @@ impl User {
     pub fn is_verified(&self) -> bool {
         self.verified_at > 0
     }
+}
+
+/// The credential state links and sessions bind to — crate-internal.
+pub(crate) struct Credential {
+    pub(crate) epoch: i64,
+    #[cfg_attr(
+        not(feature = "mail"),
+        expect(dead_code, reason = "links bind to it; only the mail flows mint links")
+    )]
+    pub(crate) email: String,
 }
 
 /// The user store. Construct once, share via `App::state` (it is `Send + Sync`
@@ -111,21 +126,37 @@ impl<B: Backend> Users<B> {
             .column(Column::new("role", ColType::Text))
             .column(Column::new("created_at", ColType::Integer))
             .column(Column::new("verified_at", ColType::Integer))
+            .column(Column::new("auth_epoch", ColType::Integer))
     }
 
-    /// Create the `users` table and its unique email index if absent.
-    /// Portable across SQLite and Postgres.
+    /// Create the `users` table, its unique email index, and the
+    /// `auth_revoked_sessions` table (single-device logouts) if absent.
+    /// Portable across SQLite and Postgres; upgrades older `users` tables in
+    /// place (new columns default to `0`).
     pub fn migrate(&self) -> Result<(), String> {
         self.backend.migrate(&Self::schema())?;
-        // Upgrade path for tables created before `verified_at` existed; the
+        // Upgrade path for tables created before these columns existed; the
         // "duplicate column" error on an already-current table is expected.
-        let _ = self.backend.execute(
-            "ALTER TABLE users ADD COLUMN verified_at BIGINT NOT NULL DEFAULT 0",
+        for col in ["verified_at", "auth_epoch"] {
+            let _ = self.backend.execute(
+                &format!("ALTER TABLE users ADD COLUMN {col} BIGINT NOT NULL DEFAULT 0"),
+                &[],
+            );
+        }
+        self.backend.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS users_email_unique ON users (email)",
             &[],
-        );
+        )?;
+        self.backend.migrate(
+            &TableSchema::new("auth_revoked_sessions")
+                .column(Column::new("id", ColType::Integer).primary())
+                .column(Column::new("sid", ColType::Text))
+                .column(Column::new("expires_at", ColType::Integer)),
+        )?;
         self.backend
             .execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS users_email_unique ON users (email)",
+                "CREATE UNIQUE INDEX IF NOT EXISTS auth_revoked_sessions_sid \
+                 ON auth_revoked_sessions (sid)",
                 &[],
             )
             .map(|_| ())
@@ -164,6 +195,7 @@ impl<B: Backend> Users<B> {
                 ("role", Value::Text(role.to_string())),
                 ("created_at", Value::Int(created_at)),
                 ("verified_at", Value::Int(0)),
+                ("auth_epoch", Value::Int(0)),
             ],
             "id",
         )?;
@@ -204,13 +236,20 @@ impl<B: Backend> Users<B> {
                     let user = user_of(&row)?;
                     // Work factor raised since this hash was made? Upgrade it
                     // while we hold the plaintext — best-effort, a rehash
-                    // failure must never fail a valid login.
+                    // failure must never fail a valid login. Same password,
+                    // so the credential generation stays; the write is
+                    // conditional on the hash we verified, so it can never
+                    // clobber a password changed concurrently.
                     if needs_rehash(hash, self.iterations)
                         && let Ok(fresh) = hash_password_with(password, self.iterations)
                     {
                         let _ = self.backend.execute(
-                            "UPDATE users SET password_hash = ? WHERE id = ?",
-                            &[Value::Text(fresh), Value::Int(user.id)],
+                            "UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?",
+                            &[
+                                Value::Text(fresh),
+                                Value::Int(user.id),
+                                Value::Text(hash.to_string()),
+                            ],
                         );
                     }
                     Ok(Some(user))
@@ -251,12 +290,14 @@ impl<B: Backend> Users<B> {
             .collect()
     }
 
-    /// Replace a user's password (same length rules as registration).
+    /// Replace a user's password (same length rules as registration) and
+    /// advance the credential generation in the same statement: every
+    /// session, remember-me token and reset link minted before dies.
     pub fn set_password(&self, id: i64, new_password: &str) -> Result<(), String> {
         check_password_len(new_password)?;
         let hash = hash_password_with(new_password, self.iterations)?;
         match self.backend.execute(
-            "UPDATE users SET password_hash = ? WHERE id = ?",
+            "UPDATE users SET password_hash = ?, auth_epoch = auth_epoch + 1 WHERE id = ?",
             &[Value::Text(hash), Value::Int(id)],
         )? {
             0 => Err(format!("no user with id {id}")),
@@ -266,7 +307,10 @@ impl<B: Backend> Users<B> {
 
     /// Replace a user's password **after verifying the current one** — the
     /// profile-screen shape (Laravel's `current_password` rule). `Ok(false)`
-    /// = wrong current password; `Err` is reserved for store failures.
+    /// = wrong current password (or a concurrent change won the race);
+    /// `Err` is reserved for store failures. Advances the credential
+    /// generation like [`set_password`](Users::set_password) — the caller's
+    /// own session dies too, so log it back in.
     pub fn change_password(
         &self,
         id: i64,
@@ -274,15 +318,60 @@ impl<B: Backend> Users<B> {
         new_password: &str,
     ) -> Result<bool, String> {
         check_password_len(new_password)?;
-        let Some(hash) = self.password_hash_of(id)? else {
+        let Some(row) = self.backend.query_one(
+            "SELECT password_hash, auth_epoch FROM users WHERE id = ?",
+            &[Value::Int(id)],
+        )?
+        else {
             return Err(format!("no user with id {id}"));
         };
+        let hash = row
+            .get("password_hash")
+            .and_then(Json::as_str)
+            .unwrap_or("");
+        let epoch = int_field(&row, "auth_epoch").unwrap_or(0);
         // An over-long `current` can match no stored hash: reject unhashed.
-        if current.len() > MAX_PASSWORD_LEN || !verify_password(current, &hash) {
+        if current.len() > MAX_PASSWORD_LEN || !verify_password(current, hash) {
             return Ok(false);
         }
-        self.set_password(id, new_password)?;
-        Ok(true)
+        self.set_password_at(id, new_password, epoch)
+    }
+
+    /// Set the password only if the credential generation is still
+    /// `expected_epoch` — the compare-and-swap behind reset links and
+    /// [`change_password`](Users::change_password): of two concurrent uses
+    /// of one credential, exactly one wins. `Ok(false)` = lost the race.
+    pub(crate) fn set_password_at(
+        &self,
+        id: i64,
+        new_password: &str,
+        expected_epoch: i64,
+    ) -> Result<bool, String> {
+        check_password_len(new_password)?;
+        let hash = hash_password_with(new_password, self.iterations)?;
+        Ok(self.backend.execute(
+            "UPDATE users SET password_hash = ?, auth_epoch = auth_epoch + 1 \
+             WHERE id = ? AND auth_epoch = ?",
+            &[
+                Value::Text(hash),
+                Value::Int(id),
+                Value::Int(expected_epoch),
+            ],
+        )? > 0)
+    }
+
+    /// Advance the user's credential generation without touching the
+    /// password: every live session, remember-me token and reset link dies
+    /// on its next check ("log out everywhere"). API tokens are separate —
+    /// see [`crate::Tokens::revoke_all`].
+    pub fn revoke_sessions(&self, id: i64) -> Result<(), String> {
+        match self.backend.execute(
+            "UPDATE users SET auth_epoch = auth_epoch + 1 WHERE id = ?",
+            &[Value::Int(id)],
+        )? {
+            0 => Err(format!("no user with id {id}")),
+            _ => Ok(()),
+        }
     }
 
     /// Change a user's display name.
@@ -297,8 +386,10 @@ impl<B: Backend> Users<B> {
     }
 
     /// Change a user's email. The new address starts **unverified**
-    /// (`verified_at` resets to 0 — send a fresh verification link). Fails
-    /// on a malformed or already-taken address.
+    /// (`verified_at` resets to 0 — send a fresh verification link), and
+    /// every verification or reset link minted for the old address dies
+    /// (links bind to the address). Fails on a malformed or already-taken
+    /// address.
     pub fn set_email(&self, id: i64, email: &str) -> Result<(), String> {
         let email = normalize_email(email)?;
         if self.find_by_email(&email)?.is_some_and(|u| u.id != id) {
@@ -335,9 +426,77 @@ impl<B: Backend> Users<B> {
         }
     }
 
-    /// The stored PHC hash for `id` — crate-internal; used to bind
-    /// password-reset links to the current credential.
-    pub(crate) fn password_hash_of(&self, id: i64) -> Result<Option<String>, String> {
+    /// Mark verified only while the account still has `email` — the
+    /// conditional write behind verification links, so a link for an old
+    /// address can never verify a new one (even racing `set_email`).
+    #[cfg(feature = "mail")]
+    pub(crate) fn mark_verified_if_email(&self, id: i64, email: &str) -> Result<bool, String> {
+        Ok(self.backend.execute(
+            "UPDATE users SET verified_at = ? WHERE id = ? AND email = ?",
+            &[
+                Value::Int(now_secs()),
+                Value::Int(id),
+                Value::Text(email.to_string()),
+            ],
+        )? > 0)
+    }
+
+    /// The credential state for `id` (`None` = no such user).
+    pub(crate) fn credential(&self, id: i64) -> Result<Option<Credential>, String> {
+        let Some(row) = self.backend.query_one(
+            "SELECT email, auth_epoch FROM users WHERE id = ?",
+            &[Value::Int(id)],
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Credential {
+            epoch: int_field(&row, "auth_epoch").unwrap_or(0),
+            email: row
+                .get("email")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        }))
+    }
+
+    /// The credential generation of `id`, unless the user is gone or
+    /// session `sid` was logged out — one round trip per guarded request.
+    pub(crate) fn session_epoch(&self, id: i64, sid: &str) -> Result<Option<i64>, String> {
+        let Some(row) = self.backend.query_one(
+            "SELECT auth_epoch, \
+             (SELECT COUNT(*) FROM auth_revoked_sessions WHERE sid = ?) AS revoked \
+             FROM users WHERE id = ?",
+            &[Value::Text(sid.to_string()), Value::Int(id)],
+        )?
+        else {
+            return Ok(None);
+        };
+        if int_field(&row, "revoked").unwrap_or(1) != 0 {
+            return Ok(None);
+        }
+        Ok(Some(int_field(&row, "auth_epoch").unwrap_or(0)))
+    }
+
+    /// Record session `sid` as logged out until `expires_at` (its own
+    /// expiry — past that it is dead anyway), pruning expired entries on
+    /// the way so the table stays bounded by live sessions.
+    pub(crate) fn revoke_session(&self, sid: &str, expires_at: i64) -> Result<(), String> {
+        self.backend.execute(
+            "DELETE FROM auth_revoked_sessions WHERE expires_at < ?",
+            &[Value::Int(now_secs())],
+        )?;
+        self.backend
+            .execute(
+                "INSERT INTO auth_revoked_sessions (sid, expires_at) VALUES (?, ?) \
+                 ON CONFLICT (sid) DO NOTHING",
+                &[Value::Text(sid.to_string()), Value::Int(expires_at)],
+            )
+            .map(|_| ())
+    }
+
+    #[cfg(test)]
+    fn password_hash_of(&self, id: i64) -> Result<Option<String>, String> {
         Ok(self
             .backend
             .query_one(
@@ -377,6 +536,10 @@ impl<B: Backend> Users<B> {
             None => Ok(None),
         }
     }
+}
+
+fn int_field(row: &Json, key: &str) -> Option<i64> {
+    row.get(key).and_then(Json::as_f64).map(|f| f as i64)
 }
 
 fn user_of(row: &Json) -> Result<User, String> {
@@ -598,12 +761,74 @@ mod tests {
         assert!(users.set_email(other.id, "not-an-email").is_err());
     }
 
+    fn epoch_of(users: &Users<Db>, id: i64) -> i64 {
+        users.credential(id).unwrap().unwrap().epoch
+    }
+
+    #[test]
+    fn password_writes_advance_the_epoch_and_rehash_does_not() {
+        let users = store();
+        let u = users.register("ep@b.co", "password1").unwrap();
+        assert_eq!(epoch_of(&users, u.id), 0);
+        users.set_password(u.id, "password2").unwrap();
+        assert_eq!(epoch_of(&users, u.id), 1);
+        assert!(
+            users
+                .change_password(u.id, "password2", "password3")
+                .unwrap()
+        );
+        assert_eq!(epoch_of(&users, u.id), 2);
+        users.revoke_sessions(u.id).unwrap();
+        assert_eq!(epoch_of(&users, u.id), 3);
+        assert!(users.revoke_sessions(999).is_err());
+        // A stale compare-and-swap loses and changes nothing.
+        assert!(!users.set_password_at(u.id, "password4", 0).unwrap());
+        assert!(
+            users
+                .authenticate("ep@b.co", "password3")
+                .unwrap()
+                .is_some()
+        );
+        assert!(users.set_password_at(u.id, "password4", 3).unwrap());
+        assert!(
+            users
+                .authenticate("ep@b.co", "password4")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn migrate_upgrades_a_pre_epoch_table() {
+        let db = Db::memory().unwrap();
+        db.execute(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, \
+             password_hash TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL, \
+             created_at INTEGER NOT NULL, verified_at INTEGER NOT NULL)",
+            &[],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO users (email, password_hash, name, role, created_at, verified_at) \
+             VALUES ('old@b.co', 'x', '', 'user', 1, 0)",
+            &[],
+        )
+        .unwrap();
+        let users = Users::new(db).iterations(1_000);
+        users.migrate().unwrap();
+        users.migrate().unwrap(); // idempotent
+        let old = users.find_by_email("old@b.co").unwrap().unwrap();
+        assert_eq!(epoch_of(&users, old.id), 0);
+        assert!(users.register("new@b.co", "password1").is_ok());
+    }
+
     #[test]
     fn login_rehashes_weaker_hashes() {
-        let users = store(); // iterations(1_000)
+        let users = Users::new(Db::memory().unwrap()).iterations(2_000);
+        users.migrate().unwrap();
         let u = users.register("a@b.co", "password1").unwrap();
         // Downgrade the stored hash below the store's work factor.
-        let weak = hash_password_with("password1", 500).unwrap();
+        let weak = hash_password_with("password1", 1_000).unwrap();
         users
             .backend
             .execute(
@@ -614,10 +839,12 @@ mod tests {
         assert!(users.authenticate("a@b.co", "password1").unwrap().is_some());
         let upgraded = users.password_hash_of(u.id).unwrap().unwrap();
         assert!(
-            upgraded.contains("i=1000"),
+            upgraded.contains("i=2000"),
             "hash was not upgraded: {upgraded}"
         );
         assert!(users.authenticate("a@b.co", "password1").unwrap().is_some());
+        // Rehashing is not a credential change: nothing gets logged out.
+        assert_eq!(epoch_of(&users, u.id), 0);
     }
 
     #[test]

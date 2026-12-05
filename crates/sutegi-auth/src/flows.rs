@@ -2,12 +2,20 @@
 //! **password reset**, Laravel-defaults style — sensible templates, signed
 //! expiring links, no state tables.
 //!
-//! - Verification links live 24 h and flip `users.verified_at` on confirm.
-//! - Reset links live 1 h and are **bound to the current password hash**, so
-//!   the moment the password changes (by this reset or any other means) every
-//!   outstanding reset link dies. Stateless single-use, in effect.
-//! - [`AuthMail::send_password_reset`] is enumeration-safe: unknown emails
-//!   return `Ok` and send nothing.
+//! - Verification links live 24 h, are **bound to the address** they were
+//!   mailed to, and flip `users.verified_at` on confirm only while the
+//!   account still has that address.
+//! - Reset links live 1 h and are **bound to the credential generation and
+//!   the address**: any password change, "log out everywhere", or email
+//!   change kills every outstanding link, and applying one is a
+//!   compare-and-swap — of two concurrent uses, exactly one wins.
+//! - A completed reset revokes every session, remember-me token and (with
+//!   [`Auth::tokens`](crate::Auth::tokens) attached) API token.
+//! - [`AuthMail::send_password_reset`] is enumeration-resistant: known and
+//!   unknown addresses do the same lookup, signing and rendering work and
+//!   return the same `Ok(())`; delivery failures are logged, never returned.
+//!   SMTP latency itself still differs — for strict timing parity, call it
+//!   from a background job rather than inline in the request.
 //!
 //! ```ignore
 //! let secret = config.require("LINK_SECRET")?; // >= 32 random bytes
@@ -15,13 +23,14 @@
 //! mail.send_verification(&user)?;                       // on register
 //! mail.confirm_email(&auth.users, &token)?;             // GET /verify-email
 //! mail.send_password_reset(&auth.users, &email)?;       // POST /forgot-password
-//! mail.reset_password(&auth.users, &token, &new_pw)?;   // POST /reset-password
+//! mail.reset_password(&auth, &token, &new_pw)?;         // POST /reset-password
 //! ```
 
-use crate::links::Links;
-use crate::users::{User, Users, now_secs};
+use crate::Auth;
+use crate::links::{Links, fingerprint};
+use crate::users::{User, Users, normalize_email, now_secs};
 use std::sync::Arc;
-use sutegi_mail::{Mailer, Theme};
+use sutegi_mail::{Email, Mailer, Theme};
 use sutegi_orm::Backend;
 
 const VERIFY_PURPOSE: &str = "verify-email";
@@ -89,11 +98,15 @@ impl AuthMail {
 
     // --- email verification ---
 
-    /// Mail `user` a verification link. Returns the link (for logs/tests).
+    /// Mail `user` a verification link for their **current** address.
+    /// Returns the link (for logs/tests).
     pub fn send_verification(&self, user: &User) -> Result<String, String> {
-        let token = self
-            .links
-            .mint(VERIFY_PURPOSE, user.id, now_secs() + self.verify_ttl, "");
+        let token = self.links.mint(
+            VERIFY_PURPOSE,
+            user.id,
+            now_secs() + self.verify_ttl,
+            &fingerprint(&[&user.email]),
+        );
         let url = format!("{}{}?token={token}", self.base_url, self.verify_path);
         let hours = self.verify_ttl / 3_600;
         let app = self.theme.app_name.clone();
@@ -101,7 +114,7 @@ impl AuthMail {
             self.theme
                 .message()
                 .subject(&format!("Verify your email — {app}"))
-                .greeting(&format!("Hi{},", greeting(user)))
+                .greeting(&format!("Hi{},", greeting(&user.name)))
                 .line(&format!(
                     "Confirm your email address for {app} by clicking the button below."
                 ))
@@ -116,126 +129,199 @@ impl AuthMail {
     }
 
     /// Confirm a verification token: marks the user verified and returns it.
-    /// `Ok(None)` for invalid/expired tokens.
+    /// `Ok(None)` for invalid or expired tokens, and for tokens minted for an
+    /// address the account no longer has.
     pub fn confirm_email<B: Backend>(
         &self,
         users: &Users<B>,
         token: &str,
     ) -> Result<Option<User>, String> {
-        let Some((uid, _)) = self.links.verify(VERIFY_PURPOSE, token, now_secs()) else {
+        let Some((uid, bind)) = self.links.verify(VERIFY_PURPOSE, token, now_secs()) else {
             return Ok(None);
         };
-        match users.find(uid)? {
-            Some(_) => {
-                users.mark_verified(uid)?;
-                users.find(uid)
-            }
-            None => Ok(None),
+        let Some(cred) = users.credential(uid)? else {
+            return Ok(None);
+        };
+        if fingerprint(&[&cred.email]) != bind {
+            return Ok(None); // the address changed since the link was mailed
         }
+        if !users.mark_verified_if_email(uid, &cred.email)? {
+            return Ok(None); // …or changed just now
+        }
+        users.find(uid)
     }
 
     // --- password reset ---
 
-    /// Mail a reset link to `email` if an account exists. Always `Ok` on
-    /// unknown addresses (no account enumeration). Returns the link when one
-    /// was sent.
+    /// Mail a reset link to `email` if an account exists. Always `Ok(())`
+    /// whether or not it does, after the same lookup, signing and rendering
+    /// work either way; a delivery failure is logged (target `auth`), not
+    /// returned — the caller's response must not depend on it. `Err` only
+    /// for a failing user store, which says nothing about the address.
     pub fn send_password_reset<B: Backend>(
         &self,
         users: &Users<B>,
         email: &str,
-    ) -> Result<Option<String>, String> {
-        let Some(user) = users.find_by_email(email).unwrap_or(None) else {
-            return Ok(None);
+    ) -> Result<(), String> {
+        let Ok(email) = normalize_email(email) else {
+            return Ok(());
         };
-        let Some(bind) = self.hash_bind(users, user.id)? else {
-            return Ok(None);
+        let account = match users.find_by_email(&email)? {
+            Some(user) => users.credential(user.id)?.map(|cred| (user, cred)),
+            None => None,
         };
+        // Unknown addresses mint and render a decoy for uid 0 (never a real
+        // row id), then drop it unsent.
+        let (uid, epoch, name) = match &account {
+            Some((user, cred)) => (user.id, cred.epoch, user.name.as_str()),
+            None => (0, 0, ""),
+        };
+        let bind = fingerprint(&[&epoch.to_string(), &email]);
         let token = self
             .links
-            .mint(RESET_PURPOSE, user.id, now_secs() + self.reset_ttl, &bind);
+            .mint(RESET_PURPOSE, uid, now_secs() + self.reset_ttl, &bind);
         let url = format!("{}{}?token={token}", self.base_url, self.reset_path);
-        let minutes = self.reset_ttl / 60;
-        let app = self.theme.app_name.clone();
-        self.mailer.send(
-            self.theme
-                .message()
-                .subject(&format!("Reset your password — {app}"))
-                .greeting(&format!("Hi{},", greeting(&user)))
-                .line(&format!(
-                    "We received a request to reset your {app} password."
-                ))
-                .action("Reset password", &url)
-                .note(&format!(
-                    "The link is valid for {minutes} minute(s) and stops working once your password changes. If you didn't ask for this, ignore this email."
-                ))
-                .email()?
-                .to(&user.email),
-        )?;
-        Ok(Some(url))
+        let message = self.reset_email(name, &email, &url);
+        let (Some(_), Ok(message)) = (account, message) else {
+            return Ok(());
+        };
+        if let Err(e) = self.mailer.send(message) {
+            sutegi_log::error!("auth", "password reset mail failed", error = e.as_str());
+        }
+        Ok(())
     }
 
-    /// Apply a reset token: sets the new password and returns the user.
-    /// `Ok(None)` for invalid, expired, or already-consumed tokens (the
-    /// hash binding no longer matches once the password changed).
+    fn reset_email(&self, name: &str, to: &str, url: &str) -> Result<Email, String> {
+        let minutes = self.reset_ttl / 60;
+        let app = self.theme.app_name.clone();
+        Ok(self
+            .theme
+            .message()
+            .subject(&format!("Reset your password — {app}"))
+            .greeting(&format!("Hi{},", greeting(name)))
+            .line(&format!(
+                "We received a request to reset your {app} password."
+            ))
+            .action("Reset password", url)
+            .note(&format!(
+                "The link is valid for {minutes} minute(s) and stops working once your password or email address changes. If you didn't ask for this, ignore this email."
+            ))
+            .email()?
+            .to(to))
+    }
+
+    /// Apply a reset token: sets the new password, revokes every session,
+    /// remember-me token and attached API token, and returns the user.
+    /// `Ok(None)` for invalid, expired, already-consumed or superseded tokens
+    /// (the credential generation or address moved since minting), and for
+    /// the loser of two concurrent uses of one link.
     pub fn reset_password<B: Backend>(
         &self,
-        users: &Users<B>,
+        auth: &Auth<B>,
         token: &str,
         new_password: &str,
     ) -> Result<Option<User>, String> {
         let Some((uid, bind)) = self.links.verify(RESET_PURPOSE, token, now_secs()) else {
             return Ok(None);
         };
-        if self.hash_bind(users, uid)? != Some(bind) {
-            return Ok(None); // password changed since the link was minted
+        let Some(cred) = auth.users.credential(uid)? else {
+            return Ok(None);
+        };
+        if fingerprint(&[&cred.epoch.to_string(), &cred.email]) != bind {
+            return Ok(None);
         }
-        users.set_password(uid, new_password)?;
-        users.find(uid)
-    }
-
-    /// A short fingerprint of the user's current password hash.
-    fn hash_bind<B: Backend>(&self, users: &Users<B>, uid: i64) -> Result<Option<String>, String> {
-        Ok(users
-            .password_hash_of(uid)?
-            .map(|h| crate::password::fingerprint(&h)))
+        if !auth.users.set_password_at(uid, new_password, cred.epoch)? {
+            return Ok(None); // a concurrent use of this link won
+        }
+        auth.revoke_after_reset(uid)?;
+        auth.users.find(uid)
     }
 }
 
-fn greeting(user: &User) -> String {
-    if user.name.is_empty() {
+fn greeting(name: &str) -> String {
+    if name.is_empty() {
         String::new()
     } else {
-        format!(" {}", user.name)
+        format!(" {name}")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Remember, Tokens};
     use sutegi_mail::transports::Memory;
     use sutegi_orm::db::Db;
+    use sutegi_session::Sessions;
+    use sutegi_web::{Request, Response};
 
-    fn rig() -> (Users<Db>, AuthMail, Memory) {
-        let users = Users::new(Db::memory().unwrap()).iterations(1_000);
+    const SECRET: &[u8] = b"link-secret-0123456789abcdef012345";
+
+    fn rig() -> (Auth<Db>, AuthMail, Memory) {
+        let db = Db::memory().unwrap();
+        let users = Users::new(db.clone()).iterations(1_000);
         users.migrate().unwrap();
+        let tokens = Tokens::new(db.clone());
+        tokens.migrate().unwrap();
+        let remember = Remember::new(db).insecure();
+        remember.migrate().unwrap();
+        let auth = Auth::new(
+            users,
+            Sessions::new(b"session-secret-0123456789abcdef0123").insecure(),
+        )
+        .remember(remember)
+        .tokens(tokens);
         let mem = Memory::new();
         let mailer = Arc::new(Mailer::new(mem.clone(), "App <app@example.com>").unwrap());
-        let mail = AuthMail::new(
-            mailer,
-            b"link-secret-0123456789abcdef012345",
-            "https://app.test/",
-            "TestApp",
-        );
-        (users, mail, mem)
+        let mail = AuthMail::new(mailer, SECRET, "https://app.test/", "TestApp");
+        (auth, mail, mem)
     }
 
     fn token_of(url: &str) -> String {
         url.split_once("token=").unwrap().1.to_string()
     }
 
+    /// The reset link from the last mail sent.
+    fn last_link(mem: &Memory) -> String {
+        let sent = mem.sent();
+        let text = sent.last().unwrap().0.text.clone().unwrap();
+        let start = text.find("https://app.test/reset-password?token=").unwrap();
+        text[start..]
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .trim_end_matches([')', '>', '.'])
+            .to_string()
+    }
+
+    fn request(cookie: Option<String>) -> Request {
+        Request {
+            method: sutegi_web::Method::Get,
+            path: "/".into(),
+            query: String::new(),
+            version: "HTTP/1.1".into(),
+            headers: cookie
+                .map(|c| vec![("Cookie".to_string(), c)])
+                .unwrap_or_default(),
+            body: vec![],
+            peer: None,
+        }
+    }
+
+    fn cookie_pair(resp: &Response, name: &str) -> String {
+        resp.headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            .filter_map(|(_, v)| v.split(';').next())
+            .find(|kv| kv.starts_with(&format!("{name}=")))
+            .unwrap()
+            .to_string()
+    }
+
     #[test]
     fn verification_flow_end_to_end() {
-        let (users, mail, mem) = rig();
+        let (auth, mail, mem) = rig();
+        let users = &auth.users;
         let user = users
             .register_with("v@a.co", "password1", "Vera", "user")
             .unwrap();
@@ -249,30 +335,53 @@ mod tests {
         assert!(sent.subject.contains("TestApp"));
         assert!(rendered.contains("Message-ID"));
 
-        let confirmed = mail
-            .confirm_email(&users, &token_of(&url))
-            .unwrap()
-            .unwrap();
+        let confirmed = mail.confirm_email(users, &token_of(&url)).unwrap().unwrap();
         assert!(confirmed.is_verified());
         // Idempotent, and garbage tokens are just None.
         assert!(
-            mail.confirm_email(&users, &token_of(&url))
+            mail.confirm_email(users, &token_of(&url))
                 .unwrap()
                 .is_some()
         );
-        assert!(mail.confirm_email(&users, "junk").unwrap().is_none());
+        assert!(mail.confirm_email(users, "junk").unwrap().is_none());
     }
 
     #[test]
-    fn reset_flow_binds_to_password() {
-        let (users, mail, mem) = rig();
+    fn verification_link_cannot_verify_a_changed_address() {
+        let (auth, mail, _mem) = rig();
+        let users = &auth.users;
+        // Attacker registers with their own inbox and keeps the link…
+        let user = users.register("attacker@evil.co", "password1").unwrap();
+        let url = mail.send_verification(&user).unwrap();
+        // …then switches the account to the victim's address.
+        users.set_email(user.id, "victim@corp.com").unwrap();
+        assert!(
+            mail.confirm_email(users, &token_of(&url))
+                .unwrap()
+                .is_none()
+        );
+        assert!(!users.find(user.id).unwrap().unwrap().is_verified());
+        // A link mailed to the new address still works.
+        let moved = users.find(user.id).unwrap().unwrap();
+        let fresh = mail.send_verification(&moved).unwrap();
+        assert!(
+            mail.confirm_email(users, &token_of(&fresh))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn reset_flow_binds_to_credentials() {
+        let (auth, mail, mem) = rig();
+        let users = &auth.users;
         users.register("r@a.co", "oldpassword").unwrap();
 
-        let url = mail.send_password_reset(&users, "R@a.co").unwrap().unwrap();
+        mail.send_password_reset(users, "R@a.co").unwrap();
         assert_eq!(mem.count(), 1);
-        let token = token_of(&url);
+        let token = token_of(&last_link(&mem));
 
-        let reset = mail.reset_password(&users, &token, "newpassword1").unwrap();
+        let reset = mail.reset_password(&auth, &token, "newpassword1").unwrap();
         assert!(reset.is_some());
         assert!(
             users
@@ -287,9 +396,9 @@ mod tests {
                 .is_none()
         );
 
-        // The same link is dead now — the hash binding changed.
+        // The same link is dead now — the credential generation moved.
         assert!(
-            mail.reset_password(&users, &token, "another-pass1")
+            mail.reset_password(&auth, &token, "another-pass1")
                 .unwrap()
                 .is_none()
         );
@@ -302,36 +411,120 @@ mod tests {
     }
 
     #[test]
+    fn reset_link_dies_on_email_change_and_logout_everywhere() {
+        let (auth, mail, mem) = rig();
+        let user = auth.users.register("m@a.co", "password1").unwrap();
+        mail.send_password_reset(&auth.users, "m@a.co").unwrap();
+        let before_move = token_of(&last_link(&mem));
+        auth.users.set_email(user.id, "moved@a.co").unwrap();
+        assert!(
+            mail.reset_password(&auth, &before_move, "password2")
+                .unwrap()
+                .is_none()
+        );
+
+        mail.send_password_reset(&auth.users, "moved@a.co").unwrap();
+        let before_logout = token_of(&last_link(&mem));
+        auth.logout_everywhere(user.id).unwrap();
+        assert!(
+            mail.reset_password(&auth, &before_logout, "password2")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            auth.users
+                .authenticate("moved@a.co", "password1")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn reset_revokes_sessions_remember_and_api_tokens() {
+        let (auth, mail, mem) = rig();
+        let user = auth.users.register("t@a.co", "password1").unwrap();
+        let login = auth
+            .login_remembered(&request(None), &user, Response::new(200))
+            .unwrap();
+        let session = request(Some(cookie_pair(&login, "sutegi_session")));
+        let remembered = request(Some(cookie_pair(&login, crate::REMEMBER_COOKIE)));
+        let tokens = auth.tokens.as_ref().unwrap();
+        let (api, _) = tokens.issue(user.id, "agent").unwrap();
+        assert_eq!(auth.user_id(&session).unwrap(), Some(user.id));
+        assert_eq!(tokens.verify(&api).unwrap(), Some(user.id));
+
+        mail.send_password_reset(&auth.users, "t@a.co").unwrap();
+        let token = token_of(&last_link(&mem));
+        assert!(
+            mail.reset_password(&auth, &token, "password2")
+                .unwrap()
+                .is_some()
+        );
+
+        assert_eq!(auth.user_id(&session).unwrap(), None);
+        assert!(auth.identify(&remembered).unwrap().is_none());
+        assert_eq!(tokens.verify(&api).unwrap(), None);
+    }
+
+    #[test]
     fn reset_for_unknown_email_sends_nothing() {
-        let (users, mail, mem) = rig();
+        let (auth, mail, mem) = rig();
+        assert_eq!(mail.send_password_reset(&auth.users, "ghost@a.co"), Ok(()));
         assert_eq!(
-            mail.send_password_reset(&users, "ghost@a.co").unwrap(),
-            None
+            mail.send_password_reset(&auth.users, "not an email"),
+            Ok(())
         );
         assert_eq!(mem.count(), 0);
     }
 
+    struct Down;
+
+    impl sutegi_mail::Transport for Down {
+        fn send(&self, _: &Email, _: &str, _: &str) -> Result<String, String> {
+            Err("smtp: connection refused to relay.internal:25".to_string())
+        }
+    }
+
+    #[test]
+    fn reset_mail_failure_is_logged_not_returned() {
+        let (auth, _, _) = rig();
+        auth.users.register("k@a.co", "password1").unwrap();
+        let mail = AuthMail::new(
+            Arc::new(Mailer::new(Down, "App <app@example.com>").unwrap()),
+            SECRET,
+            "https://app.test",
+            "TestApp",
+        );
+        // Known and unknown addresses answer identically even when SMTP is
+        // down — the failure only reaches the log.
+        let (known, logs) = sutegi_log::capture(|| mail.send_password_reset(&auth.users, "k@a.co"));
+        assert_eq!(known, Ok(()));
+        assert!(logs.iter().any(|r| r.target == "auth"));
+        assert_eq!(mail.send_password_reset(&auth.users, "ghost@a.co"), Ok(()));
+    }
+
     #[test]
     fn expired_links_are_rejected() {
-        let (users, mail, _mem) = rig();
-        let user = users.register("e@a.co", "password1").unwrap();
+        let (auth, mail, _mem) = rig();
+        let user = auth.users.register("e@a.co", "password1").unwrap();
         let mail = AuthMail {
             verify_ttl: -10, // already expired at mint time
             ..mail
         };
         let url = mail.send_verification(&user).unwrap();
         assert!(
-            mail.confirm_email(&users, &token_of(&url))
+            mail.confirm_email(&auth.users, &token_of(&url))
                 .unwrap()
                 .is_none()
         );
-        assert!(!users.find(user.id).unwrap().unwrap().is_verified());
+        assert!(!auth.users.find(user.id).unwrap().unwrap().is_verified());
     }
 
     #[test]
     fn templates_are_multipart_with_link() {
-        let (users, mail, mem) = rig();
-        let user = users
+        let (auth, mail, mem) = rig();
+        let user = auth
+            .users
             .register_with("t@a.co", "password1", "Toni", "user")
             .unwrap();
         let url = mail.send_verification(&user).unwrap();
