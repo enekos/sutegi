@@ -9,10 +9,10 @@ authors.workspace = true
 description = "Durable job queues on SQLite and PostgreSQL with atomic claims, retries, deduplication, and dead-letter handling."
 
 [dependencies]
-sutegi-orm = { path = "../sutegi-orm", version = "0.16.0" }
-sutegi-json = { path = "../sutegi-json", version = "0.16.0" }
-sutegi-log = { path = "../sutegi-log", version = "0.16.0" }
-sutegi-otel = { path = "../sutegi-otel", version = "0.16.0", optional = true }
+sutegi-orm = { path = "../sutegi-orm", version = "0.17.0" }
+sutegi-json = { path = "../sutegi-json", version = "0.17.0" }
+sutegi-log = { path = "../sutegi-log", version = "0.17.0" }
+sutegi-otel = { path = "../sutegi-otel", version = "0.17.0", optional = true }
 
 # The queue is backend-agnostic — these only decide which backend its own tests
 # can reach. An app enables its backend on sutegi-orm (or the sutegi facade).
@@ -24,7 +24,7 @@ postgres = ["sutegi-orm/postgres"]
 otel = ["dep:sutegi-otel"]
 
 [dev-dependencies]
-sutegi-orm = { path = "../sutegi-orm", version = "0.16.0", features = ["sqlite"] }
+sutegi-orm = { path = "../sutegi-orm", version = "0.17.0", features = ["sqlite"] }
 zin-spec = { git = "https://github.com/enekos/zin.git", rev = "ac519cf47d35445a8610b26e7914da1f66cb5be4" }
 
 [lints]

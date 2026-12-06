@@ -9,11 +9,11 @@ authors.workspace = true
 description = "Encrypted, expiring cookie sessions, signed tokens, and CSRF tokens for Sutegi HTTP applications."
 
 [dependencies]
-sutegi-json = { path = "../sutegi-json", version = "0.16.0" }
-sutegi-web = { path = "../sutegi-web", version = "0.16.0" }
+sutegi-json = { path = "../sutegi-json", version = "0.17.0" }
+sutegi-web = { path = "../sutegi-web", version = "0.17.0" }
 # The shared hand-rolled, known-answer-tested primitives (same HMAC-SHA256 the
 # Postgres driver's SCRAM uses) — this crate is now zero-third-party-dep.
-sutegi-crypto = { path = "../sutegi-crypto", version = "0.16.0" }
+sutegi-crypto = { path = "../sutegi-crypto", version = "0.17.0" }
 
 [lints]
 workspace = true

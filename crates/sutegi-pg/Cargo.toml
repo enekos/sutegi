@@ -9,8 +9,8 @@ authors.workspace = true
 description = "Blocking PostgreSQL wire-protocol client built on std, with SCRAM authentication, parameterized queries, and connection pooling."
 
 [dependencies]
-sutegi-json = { path = "../sutegi-json", version = "0.16.0" }
-sutegi-crypto = { path = "../sutegi-crypto", version = "0.16.0" }
+sutegi-json = { path = "../sutegi-json", version = "0.17.0" }
+sutegi-crypto = { path = "../sutegi-crypto", version = "0.17.0" }
 
 [lints]
 workspace = true

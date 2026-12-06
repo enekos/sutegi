@@ -16,8 +16,8 @@ include = ["src/**", "csrc/**", "Cargo.toml", "README.md"]
 build = ["dep:sutegi-json"]
 
 [dependencies]
-sutegi-macros = { path = "../sutegi-macros", version = "0.16.0" }
-sutegi-json = { path = "../sutegi-json", version = "0.16.0", optional = true }
+sutegi-macros = { path = "../sutegi-macros", version = "0.17.0" }
+sutegi-json = { path = "../sutegi-json", version = "0.17.0", optional = true }
 
 [lints]
 workspace = true
