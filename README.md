@@ -18,9 +18,9 @@ Three design goals, held simultaneously:
 
 ## Quickstart
 
-**[Browse the documentation](docs/README.md)** — the complete website content as
-Markdown, including the [overview](docs/OVERVIEW.md), [Todo tutorial](docs/TUTORIAL.md),
-and 53 reference topics with previous/next navigation.
+**[Read the documentation](https://enekos.github.io/sutegi/)**: the
+[overview](docs/index.md), the [Todo tutorial](docs/TUTORIAL.md), 54 reference topics
+and 15 deep dives. The same Markdown is [browsable on GitHub](docs/README.md).
 
 Requires **Rust 1.100** or newer (edition 2024). Inside this repo, `rustup`
 picks the pinned toolchain from `rust-toolchain.toml` automatically.

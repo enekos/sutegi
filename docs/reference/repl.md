@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← The CLI](cli.md) · [Documentation index](../README.md) · [Collections →](collections.md)
-
 # The REPL
 
 The `repl` feature is a tinker-style interactive shell. It is deliberately **not** a Rust evaluator — that would need a compiler toolchain and third-party machinery — but a command shell over the surfaces your app already exposes: the agent contract (introspection, the tool manifest, tool invocation with SSE frames printed live, raw HTTP through your own routes) and, with a `Backend` attached, the data layer (raw SQL, a `where`-clause query DSL, KV, the event store, the job queue).
@@ -30,7 +26,3 @@ sutegi> jobs
 ```
 
 Two transports, one command set. In-process it consumes the built `App`; remote mode drives a *running* app over plain HTTP with no source access — exactly the way an LLM does — which is why `sutegi repl <addr>` works against any sutegi app. `Repl::eval(line)` is the programmatic seam the loop is built on, so the same commands are scriptable and testable.
-
----
-
-[← The CLI](cli.md) · [Documentation index](../README.md) · [Collections →](collections.md)

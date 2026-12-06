@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← JSON path queries](json.md) · [Documentation index](../README.md) · [Embeddings & vectors →](vectors.md)
-
 # Full-text & hybrid search
 
 One grammar and one API over `tsvector` (Postgres) and FTS5 (SQLite), plus RAG-shaped hybrid retrieval. `search::setup` creates the artifacts, `search::search` returns ranked base-table rows, and `search::hybrid_search` fuses a lexical leg with a vector leg.
@@ -48,7 +44,3 @@ flowchart TD
 
 > [!TIP]
 > **Deep dive:** [the long-form guide](../SEARCH.md), with every option and edge case.
-
----
-
-[← JSON path queries](json.md) · [Documentation index](../README.md) · [Embeddings & vectors →](vectors.md)

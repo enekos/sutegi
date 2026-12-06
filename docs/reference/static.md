@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Validation](validation.md) · [Documentation index](../README.md) · [Logging →](logging.md)
-
 # Static files
 
 `App::static_dir(prefix, dir)` mounts a directory as a rest route. It is enough to serve a built SPA next to your API: point `/` at `dist` and register it last, since routes match in registration order.
@@ -19,7 +15,3 @@ App::new("site")
 ```
 
 Traversal attempts, dotfiles and backslashes are `404`s rather than reads outside the root; a directory (or the bare prefix) serves its `index.html`.
-
----
-
-[← Validation](validation.md) · [Documentation index](../README.md) · [Logging →](logging.md)

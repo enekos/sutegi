@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← PubSub](pubsub.md) · [Documentation index](../README.md) · [Testing →](testing.md)
-
 # Channels & presence
 
 Channels (`channels`) are the realtime identity feature: many topics multiplexed over one socket, with joins, replies, broadcasts, per-membership state — and an agent manifest. Phoenix is the design reference; the deltas are deliberate.
@@ -112,7 +108,3 @@ The `presence` feature adds who’s-online tracking: `Presence::track` / `untrac
 
 > [!TIP]
 > **Deep dive:** [the long-form guide](../REALTIME.md), with every option and edge case.
-
----
-
-[← PubSub](pubsub.md) · [Documentation index](../README.md) · [Testing →](testing.md)

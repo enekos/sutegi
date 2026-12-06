@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Templates](templates.md) · [Documentation index](../README.md) · [Validation →](validation.md)
-
 # Sessions & CSRF
 
 The `session` feature provides signed-cookie sessions (HMAC-SHA256) with no server-side store: `Sessions::new(secret)`, then `load` a session off the request, `set`/ `get`/`remove` values, and `save` it onto the response. A bare session expires only through the cookie’s `Max-Age` (24 hours by default, `.max_age(…)`), which the client controls: a stolen cookie stays valid. For logins, use [Auth](auth.md), which stamps an `exp` inside the signed payload (`Auth::ttl`) so a stolen session dies on schedule no matter what the client claims. Call `.insecure()` in local `http://` development to drop the cookie’s `Secure` flag.
@@ -52,7 +48,3 @@ sequenceDiagram
 *The CSRF token lives inside the signed cookie, so issuing and checking it needs no server-side store.*
 
 This is the machinery [`Auth`](auth.md) is built on; use it directly for lightweight per-visitor state like a cart or a wizard step.
-
----
-
-[← Templates](templates.md) · [Documentation index](../README.md) · [Validation →](validation.md)

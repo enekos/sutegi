@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Sessions & CSRF](sessions.md) · [Documentation index](../README.md) · [Static files →](static.md)
-
 # Validation
 
 Never trust the request body. Deriving `Validate` alongside `Model` reads the `#[validate(…)]` field attributes and generates the type’s ruleset at build time. In a handler, `c.validated::<Todo>()` parses the body, validates it, and hydrates a typed value — or returns a `422` with structured, per-field messages. The same ruleset drives the other three input surfaces (`validated_form`, `validated_query`, `validated_path`). For shapes without a model, build an ad-hoc `Ruleset` and call `c.validate`.
@@ -43,7 +39,3 @@ The rule set covers the everyday cases: `Required`, type rules (`Str`, `Integer`
 > **Agents get this for free**
 >
 > AI tool arguments are validated against each tool’s JSON schema by a second validator in the same crate (types, `required`, `enum`, bounds), returning the same structured errors — and, for streaming tools, *before* the stream opens, so a malformed call still gets a normal JSON `422`.
-
----
-
-[← Sessions & CSRF](sessions.md) · [Documentation index](../README.md) · [Static files →](static.md)

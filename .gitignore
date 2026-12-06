@@ -4,3 +4,8 @@ target/
 **/*.rs.bk
 Cargo.lock
 .DS_Store
+
+# Docs site build output (docs/, Jekyll)
+docs/_site/
+docs/.jekyll-cache/
+docs/vendor/

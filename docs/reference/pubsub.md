@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← WebSockets](websockets.md) · [Documentation index](../README.md) · [Channels & presence →](channels.md)
-
 # PubSub
 
 Topic fan-out behind one `Broker` trait, so the layer above it — channels, presence, your own code — does not know whether it is talking to one pod or a fleet. `PubSub` is the in-process broker; `PgPubSub` (`pubsub-postgres`) is the same trait over Postgres `LISTEN`/`NOTIFY`.
@@ -55,7 +51,3 @@ flowchart LR
 
 > [!TIP]
 > **Deep dive:** [the long-form guide](../REALTIME.md), with every option and edge case.
-
----
-
-[← WebSockets](websockets.md) · [Documentation index](../README.md) · [Channels & presence →](channels.md)

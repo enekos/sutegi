@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Requests & the Ctx](requests.md) · [Documentation index](../README.md) · [Templates →](templates.md)
-
 # Responses & errors
 
 `IntoResponse` is implemented for the shapes you reach for most, so a handler can return a string, a `Json`, an explicit `(status, body)` pair, a bare status code, a `redirect`, or a `Result<T, Error>`. That last one is the important one: it means the `?` operator works throughout your handlers, and any `Error` maps to a correct HTTP response.
@@ -34,7 +30,3 @@ Err(Error::unprocessable("bad shape")           // 422 with structured fields
 > **5xx bodies are redacted**
 >
 > A `4xx` message is part of your API and renders verbatim. A `5xx` message is an internal detail — a SQL error carrying your schema, a subprocess’s stderr, a path on disk — so it is logged to stderr and the client gets `{"error":"internal error"}`. Anything the caller is meant to act on belongs in a 4xx.
-
----
-
-[← Requests & the Ctx](requests.md) · [Documentation index](../README.md) · [Templates →](templates.md)

@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Relations](relations.md) · [Documentation index](../README.md) · [Defining tools →](tools.md)
-
 # The agent surface
 
 Because every route, model, tool, capability and searchable table registers its own metadata, sutegi exposes your whole app as machine-readable JSON with no extra work. `/__introspect` returns the full surface; an agent reads it once, then calls tools through `/__tools`. There is no SDK and no source access required: the app you built for humans is the app the model drives.
@@ -59,8 +55,4 @@ sequenceDiagram
 > [!NOTE]
 > **The full contract**
 >
-> [AGENTS.md](../../AGENTS.md) specifies the complete discover / manifest / invoke / stream protocol.
-
----
-
-[← Relations](relations.md) · [Documentation index](../README.md) · [Defining tools →](tools.md)
+> [AGENTS.md](https://github.com/enekos/sutegi/blob/master/AGENTS.md) specifies the complete discover / manifest / invoke / stream protocol.

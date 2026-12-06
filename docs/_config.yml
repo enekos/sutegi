@@ -1,0 +1,191 @@
+title: sutegi
+description: A batteries-included Rust web framework built from std up, with an AI agent as a first-class user.
+remote_theme: just-the-docs/just-the-docs@v0.10.1
+plugins:
+  - jekyll-remote-theme
+  - jekyll-relative-links
+  - jekyll-optional-front-matter
+url: https://enekos.github.io
+baseurl: /sutegi
+color_scheme: light
+search_enabled: true
+search:
+  heading_level: 3
+  button: true
+heading_anchors: true
+back_to_top: true
+back_to_top_text: Back to top
+mermaid:
+  version: "11.4.1"
+relative_links:
+  enabled: true
+  collections: false
+optional_front_matter:
+  remove_originals: true
+# README.md is the folder index for readers browsing on GitHub; the site has
+# its own home page and navigation.
+exclude:
+  - README.md
+  - Gemfile
+  - Gemfile.lock
+  - vendor
+aux_links:
+  GitHub: https://github.com/enekos/sutegi
+  crates.io: https://crates.io/crates/sutegi
+aux_links_new_tab: true
+gh_edit_link: true
+gh_edit_link_text: Edit this page on GitHub
+gh_edit_repository: https://github.com/enekos/sutegi
+gh_edit_branch: master
+gh_edit_source: docs
+gh_edit_view_mode: edit
+footer_content: 'MIT licensed. <a href="https://github.com/enekos/sutegi/blob/master/CHANGELOG.md">Changelog</a> · <a href="https://github.com/enekos/sutegi/blob/master/ROADMAP.md">Roadmap</a>'
+
+# The pages are plain Markdown so they read the same on GitHub; their place in
+# the navigation lives here instead of in front matter. Page text is never run
+# as Liquid: sutegi's own template syntax (`{{ }}`) appears throughout.
+defaults:
+  - scope: { path: "*.md" }
+    values: { layout: default, render_with_liquid: false }
+  - scope: { path: "reference/*.md" }
+    values: { layout: default, render_with_liquid: false }
+  - scope: { path: "TUTORIAL.md" }
+    values: { title: "Tutorial: your first app", nav_order: 2 }
+  - scope: { path: "reference/introduction.md" }
+    values: { title: "Introduction", parent: "Getting started", nav_order: 1 }
+  - scope: { path: "reference/philosophy.md" }
+    values: { title: "Philosophy & the bet", parent: "Getting started", nav_order: 2 }
+  - scope: { path: "reference/honesty.md" }
+    values: { title: "Is it production-ready?", parent: "Getting started", nav_order: 3 }
+  - scope: { path: "reference/installation.md" }
+    values: { title: "Installation", parent: "Getting started", nav_order: 4 }
+  - scope: { path: "reference/first-app.md" }
+    values: { title: "Your first app", parent: "Getting started", nav_order: 5 }
+  - scope: { path: "reference/configuration.md" }
+    values: { title: "Configuration", parent: "Getting started", nav_order: 6 }
+  - scope: { path: "reference/features.md" }
+    values: { title: "Feature flags", parent: "Getting started", nav_order: 7 }
+  - scope: { path: "reference/layout.md" }
+    values: { title: "Directory & conventions", parent: "Getting started", nav_order: 8 }
+  - scope: { path: "reference/deploying.md" }
+    values: { title: "Deploying", parent: "Getting started", nav_order: 9 }
+  - scope: { path: "reference/internals.md" }
+    values: { title: "Inside the server", parent: "Architecture", nav_order: 1 }
+  - scope: { path: "reference/crates.md" }
+    values: { title: "The workspace map", parent: "Architecture", nav_order: 2 }
+  - scope: { path: "reference/hexagonal.md" }
+    values: { title: "Hexagonal architecture", parent: "Architecture", nav_order: 3 }
+  - scope: { path: "reference/listeners.md" }
+    values: { title: "Listeners", parent: "Architecture", nav_order: 4 }
+  - scope: { path: "reference/routing.md" }
+    values: { title: "Routing", parent: "The basics", nav_order: 1 }
+  - scope: { path: "reference/middleware.md" }
+    values: { title: "Middleware, CORS & guards", parent: "The basics", nav_order: 2 }
+  - scope: { path: "reference/requests.md" }
+    values: { title: "Requests & the Ctx", parent: "The basics", nav_order: 3 }
+  - scope: { path: "reference/responses.md" }
+    values: { title: "Responses & errors", parent: "The basics", nav_order: 4 }
+  - scope: { path: "reference/templates.md" }
+    values: { title: "Templates", parent: "The basics", nav_order: 5 }
+  - scope: { path: "reference/sessions.md" }
+    values: { title: "Sessions & CSRF", parent: "The basics", nav_order: 6 }
+  - scope: { path: "reference/validation.md" }
+    values: { title: "Validation", parent: "The basics", nav_order: 7 }
+  - scope: { path: "reference/static.md" }
+    values: { title: "Static files", parent: "The basics", nav_order: 8 }
+  - scope: { path: "reference/logging.md" }
+    values: { title: "Logging", parent: "The basics", nav_order: 9 }
+  - scope: { path: "reference/cli.md" }
+    values: { title: "The CLI", parent: "Digging deeper", nav_order: 1 }
+  - scope: { path: "reference/repl.md" }
+    values: { title: "The REPL", parent: "Digging deeper", nav_order: 2 }
+  - scope: { path: "reference/collections.md" }
+    values: { title: "Collections", parent: "Digging deeper", nav_order: 3 }
+  - scope: { path: "reference/events.md" }
+    values: { title: "Event sourcing", parent: "Digging deeper", nav_order: 4 }
+  - scope: { path: "reference/mail.md" }
+    values: { title: "Mail", parent: "Digging deeper", nav_order: 5 }
+  - scope: { path: "reference/queues.md" }
+    values: { title: "Queues", parent: "Digging deeper", nav_order: 6 }
+  - scope: { path: "reference/actors.md" }
+    values: { title: "Actors & supervision", parent: "Digging deeper", nav_order: 7 }
+  - scope: { path: "reference/storage.md" }
+    values: { title: "File storage", parent: "Digging deeper", nav_order: 8 }
+  - scope: { path: "reference/auth.md" }
+    values: { title: "Authentication", parent: "Security", nav_order: 1 }
+  - scope: { path: "reference/crypto.md" }
+    values: { title: "Crypto primitives", parent: "Security", nav_order: 2 }
+  - scope: { path: "reference/security.md" }
+    values: { title: "Security posture", parent: "Security", nav_order: 3 }
+  - scope: { path: "reference/backend.md" }
+    values: { title: "Backends & capabilities", parent: "Database & ORM", nav_order: 1 }
+  - scope: { path: "reference/queries.md" }
+    values: { title: "The query builder", parent: "Database & ORM", nav_order: 2 }
+  - scope: { path: "reference/migrations.md" }
+    values: { title: "Migrations", parent: "Database & ORM", nav_order: 3 }
+  - scope: { path: "reference/concurrency.md" }
+    values: { title: "Locks, isolation, bulk", parent: "Database & ORM", nav_order: 4 }
+  - scope: { path: "reference/advisory.md" }
+    values: { title: "Advisory locks", parent: "Database & ORM", nav_order: 5 }
+  - scope: { path: "reference/json.md" }
+    values: { title: "JSON path queries", parent: "Database & ORM", nav_order: 6 }
+  - scope: { path: "reference/search.md" }
+    values: { title: "Full-text & hybrid search", parent: "Database & ORM", nav_order: 7 }
+  - scope: { path: "reference/vectors.md" }
+    values: { title: "Embeddings & vectors", parent: "Database & ORM", nav_order: 8 }
+  - scope: { path: "reference/reactive.md" }
+    values: { title: "Reactive queries", parent: "Database & ORM", nav_order: 9 }
+  - scope: { path: "reference/kv.md" }
+    values: { title: "The key/value store", parent: "Database & ORM", nav_order: 10 }
+  - scope: { path: "reference/models.md" }
+    values: { title: "Models", parent: "Database & ORM", nav_order: 11 }
+  - scope: { path: "reference/relations.md" }
+    values: { title: "Relations", parent: "Database & ORM", nav_order: 12 }
+  - scope: { path: "reference/agents.md" }
+    values: { title: "The agent surface", parent: "AI agents", nav_order: 1 }
+  - scope: { path: "reference/tools.md" }
+    values: { title: "Defining tools", parent: "AI agents", nav_order: 2 }
+  - scope: { path: "reference/streaming.md" }
+    values: { title: "Streaming & SSE", parent: "Realtime", nav_order: 1 }
+  - scope: { path: "reference/websockets.md" }
+    values: { title: "WebSockets", parent: "Realtime", nav_order: 2 }
+  - scope: { path: "reference/pubsub.md" }
+    values: { title: "PubSub", parent: "Realtime", nav_order: 3 }
+  - scope: { path: "reference/channels.md" }
+    values: { title: "Channels & presence", parent: "Realtime", nav_order: 4 }
+  - scope: { path: "reference/testing.md" }
+    values: { title: "Testing", parent: "Operations & testing", nav_order: 1 }
+  - scope: { path: "reference/options.md" }
+    values: { title: "Tuning & limits", parent: "Operations & testing", nav_order: 2 }
+  - scope: { path: "reference/ops.md" }
+    values: { title: "Operational endpoints", parent: "Operations & testing", nav_order: 3 }
+  - scope: { path: "ACTORS.md" }
+    values: { title: "Actors & supervision", parent: "Deep dives", nav_order: 1 }
+  - scope: { path: "CALLS.md" }
+    values: { title: "Calls in Sutegi", parent: "Deep dives", nav_order: 2 }
+  - scope: { path: "CONCURRENCY.md" }
+    values: { title: "Concurrency & throughput", parent: "Deep dives", nav_order: 3 }
+  - scope: { path: "HEXAGONAL.md" }
+    values: { title: "Building clean, hexagonal apps in sutegi", parent: "Deep dives", nav_order: 4 }
+  - scope: { path: "JSON.md" }
+    values: { title: "JSON path queries", parent: "Deep dives", nav_order: 5 }
+  - scope: { path: "LISTENERS.md" }
+    values: { title: "Listeners — non-HTTP socket loops under the app lifecycle", parent: "Deep dives", nav_order: 6 }
+  - scope: { path: "LOCKS.md" }
+    values: { title: "Advisory locks", parent: "Deep dives", nav_order: 7 }
+  - scope: { path: "LOGGING.md" }
+    values: { title: "Logging — one line format for the framework and the app", parent: "Deep dives", nav_order: 8 }
+  - scope: { path: "MIGRATIONS.md" }
+    values: { title: "Migrations", parent: "Deep dives", nav_order: 9 }
+  - scope: { path: "PGEXT.md" }
+    values: { title: "PostgreSQL extensions in Rust", parent: "Deep dives", nav_order: 10 }
+  - scope: { path: "REACTIVE.md" }
+    values: { title: "Reactive queries", parent: "Deep dives", nav_order: 11 }
+  - scope: { path: "REALTIME.md" }
+    values: { title: "Realtime", parent: "Deep dives", nav_order: 12 }
+  - scope: { path: "SEARCH.md" }
+    values: { title: "Full-text + hybrid search", parent: "Deep dives", nav_order: 13 }
+  - scope: { path: "TRACING.md" }
+    values: { title: "Tracing — OpenTelemetry on std", parent: "Deep dives", nav_order: 14 }
+  - scope: { path: "UPLOADS.md" }
+    values: { title: "Streaming uploads", parent: "Deep dives", nav_order: 15 }

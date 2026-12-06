@@ -1,0 +1,15 @@
+source "https://rubygems.org"
+
+# Jekyll 4 rather than the github-pages gem: `render_with_liquid: false` keeps
+# sutegi template syntax (`{{ }}`, `{!! !!}`) in the pages from being run as
+# Liquid, and only Jekyll 4 has it.
+gem "jekyll", "~> 4.4"
+gem "webrick", "~> 1.9"
+
+group :jekyll_plugins do
+  gem "jekyll-remote-theme", "~> 0.6"
+  gem "jekyll-relative-links", "~> 0.9"
+  gem "jekyll-optional-front-matter", "~> 0.3"
+  gem "jekyll-seo-tag", "~> 2.8"
+  gem "jekyll-include-cache", "~> 0.2"
+end

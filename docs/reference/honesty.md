@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Philosophy & the bet](philosophy.md) · [Documentation index](../README.md) · [Installation →](installation.md)
-
 # Is it production-ready?
 
 The honest answer is: **it depends on what you are asking sutegi to do, and how much you are willing to own yourself.** Rather than a marketing yes, here is the real picture.
@@ -35,7 +31,3 @@ Laravel and Phoenix took years and large communities. sutegi is a broad, coheren
 > **In short**
 >
 > Reach for sutegi when small, legible, and agent-friendly matter and you can keep your data plane on a trusted network. Do not reach for it as a drop-in replacement for a mature, audited stack fielding hostile traffic with hand-rolled crypto on the open internet — not yet.
-
----
-
-[← Philosophy & the bet](philosophy.md) · [Documentation index](../README.md) · [Installation →](installation.md)

@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Routing](routing.md) · [Documentation index](../README.md) · [Requests & the Ctx →](requests.md)
-
 # Middleware, CORS & guards
 
 Middleware comes in two flavours. **Before-middleware** (`Fn(&Request) -> Option<Response>`) runs ahead of the handler and can short-circuit by returning `Some(response)` — this is how auth guards and rate limits work. **After-middleware** (`Fn(&Request, Response) -> Response`, registered with `.after`) rewrites the outgoing response — this is how CORS and secure headers work. Wrap a before-middleware function with `mw(…)` to attach it to a group.
@@ -74,7 +70,3 @@ The batteries are built in: `logger()`, `rate_limit(max, per)`, `bearer`, `basic
 > **`ops_guard` is the one that protects `/__`**
 >
 > Introspection and tool invocation are **closed by default**: without an `ops_guard`, they return `403`. Configure the guard and send the credential it expects. It runs ahead of the global middleware chain for every `/__`-mounted route (`/__introspect`, `/__metrics`, `/__tools*`, `/__channels`, `/__actors`, your own), while `/__health` and `/__ready` stay open so orchestrator probes need no credential. It is gated on the segments the router actually matches, not on the raw path string — see [Security posture](security.md) for why that distinction was a CVE-shaped bug.
-
----
-
-[← Routing](routing.md) · [Documentation index](../README.md) · [Requests & the Ctx →](requests.md)

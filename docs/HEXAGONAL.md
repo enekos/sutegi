@@ -2,7 +2,7 @@
 
 This is the **opinionated** way to structure a non-trivial sutegi app. It's
 hexagonal architecture (a.k.a. ports & adapters / clean architecture), adapted
-to sutegi's pieces. The worked reference is [`examples/hexagonal`](../examples/hexagonal).
+to sutegi's pieces. The worked reference is [`examples/hexagonal`](https://github.com/enekos/sutegi/tree/master/examples/hexagonal).
 
 ## The one rule
 

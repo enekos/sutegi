@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Advisory locks](advisory.md) · [Documentation index](../README.md) · [Full-text & hybrid search →](search.md)
-
 # JSON path queries
 
 Query *inside* JSON columns through the builder — document-store mode for data whose schema is not known up front, which is exactly the shape agent-authored payloads arrive in.
@@ -55,7 +51,3 @@ flowchart TD
 
 > [!TIP]
 > **Deep dive:** [the long-form guide](../JSON.md), with every option and edge case.
-
----
-
-[← Advisory locks](advisory.md) · [Documentation index](../README.md) · [Full-text & hybrid search →](search.md)

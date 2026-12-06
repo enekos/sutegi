@@ -1,7 +1,3 @@
-<!-- Generated from landing/src/Docs.svelte. Run: cd landing && pnpm docs:export -->
-
-[← Logging](logging.md) · [Documentation index](../README.md) · [The REPL →](repl.md)
-
 # The CLI
 
 The `sutegi` binary is a scaffolder and a remote control. Scaffolding follows rigid conventions on purpose — one right shape per artifact — so an LLM can extend a sutegi app correctly with minimal context. `introspect` and `repl` need no source access at all: they speak the same agent contract an LLM would.
@@ -16,7 +12,3 @@ sutegi version | help
 ```
 
 Migration verbs are *not* here — they live in your own binary, because they need your model set. See [Migrations](migrations.md).
-
----
-
-[← Logging](logging.md) · [Documentation index](../README.md) · [The REPL →](repl.md)

@@ -1,10 +1,8 @@
-<!-- Generated from landing/src/{Landing,Docs}.svelte and docs/*.md. Run: cd landing && pnpm docs:export -->
-
 # Sutegi documentation
 
-Read the full website content here on GitHub. Start with the [overview](OVERVIEW.md), follow the [Todo tutorial](TUTORIAL.md), or browse a reference topic below.
+The same pages make up the [documentation site](https://enekos.github.io/sutegi/). Start with the [overview](index.md), follow the [Todo tutorial](TUTORIAL.md), or browse a reference topic below.
 
-[Project README](../README.md) · [Website](https://enekos.github.io/sutegi/) · [Examples](../examples) · [Agent contract](../AGENTS.md)
+[Project README](https://github.com/enekos/sutegi/blob/master/README.md) · [Examples](https://github.com/enekos/sutegi/tree/master/examples) · [Agent contract](https://github.com/enekos/sutegi/blob/master/AGENTS.md)
 
 ## Prologue
 
@@ -118,15 +116,14 @@ Long-form guides, maintained by hand and linked from the reference page they ext
 
 ## Maintaining these docs
 
-The overview, tutorial, reference pages, and this index are generated from the website source. Edit `landing/src/Landing.svelte` or `landing/src/Docs.svelte`, then run:
+Every page is plain Markdown and the source of truth: edit it here and the
+[documentation site](https://enekos.github.io/sutegi/) rebuilds from this folder
+on merge (Jekyll with the just-the-docs theme, configured in `_config.yml`).
 
-```bash
-cd landing
-pnpm install --frozen-lockfile
-pnpm docs:export
-pnpm docs:check
-```
-
-Commit the regenerated Markdown with the source change. The deep dives are maintained directly.
-
-Diagrams are Mermaid. On the website, a `const dName` string in `Docs.svelte` is placed with `{@render diagram(dName, 'caption')}` and rendered in the browser; the export writes it as a ` ```mermaid ` fence, which GitHub renders. In the deep dives, write the fence directly.
+- A new page needs a `defaults` entry in `_config.yml` that names its title,
+  section (`parent`) and position (`nav_order`), so the page itself stays free of
+  front matter on GitHub. Add it to the lists above as well.
+- Link pages with relative `.md` paths; the site rewrites them. Link anything
+  outside `docs/` with a full GitHub URL.
+- Diagrams are ` ```mermaid ` fences, rendered by both GitHub and the site.
+- The docs workflow builds the site and checks every link on pull requests.
