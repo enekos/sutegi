@@ -11,9 +11,9 @@ keywords = ["opentelemetry", "tracing", "otlp", "observability"]
 categories = ["development-tools::debugging", "web-programming"]
 
 [dependencies]
-sutegi-crypto = { path = "../sutegi-crypto", version = "0.16.0" }
-sutegi-json = { path = "../sutegi-json", version = "0.16.0" }
-sutegi-log = { path = "../sutegi-log", version = "0.16.0" }
+sutegi-crypto = { path = "../sutegi-crypto", version = "0.17.0" }
+sutegi-json = { path = "../sutegi-json", version = "0.17.0" }
+sutegi-log = { path = "../sutegi-log", version = "0.17.0" }
 
 [lints]
 workspace = true

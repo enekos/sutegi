@@ -7,7 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-A hardening pass from a full audit of 0.16.0. Several fixes change public APIs; see **Changed**.
+## [0.17.0] - 2026-12-06
+
+A hardening release from a full audit of 0.16.0, plus OpenTelemetry tracing and template layouts. Several fixes change public APIs (marked **BREAKING** under Changed).
+
+**Upgrading:** existing session cookies, remember-me tokens and outstanding verification and reset links stop working once, because sessions are now sealed and bound to a credential generation; users sign in again. `Users::migrate`, `Queue::migrate` and `Projections::migrate` add the new columns in place. Postgres servers that only offer MD5 or cleartext authentication need `AuthMethods::LEGACY` (or `require_auth=…,md5`).
+
+### Added
+
+- `sutegi-otel` and the `otel` feature add OpenTelemetry tracing on `std` only: W3C `traceparent` propagation, parent-based and ratio sampling, and batched OTLP/HTTP JSON export configured from the standard `OTEL_*` variables. Requests get server spans named by route, ORM statements get client spans, and queue jobs get producer and consumer spans that continue the dispatching request's trace. Log lines inside a sampled span carry `trace_id` and `span_id`. `/__traces` serves recent spans to agents behind the ops guard. [Tracing guide](docs/TRACING.md)
+- Templates: layouts. `@extends(layout)` renders a layout with the template's `@section(name) … @endsection` blocks (or inline `@section(name, "value")`) in its `@yield(name, "default")` slots. Layouts nest, `@parent` renders the overridden section, partials inside a layout can `@yield`, and an `@include`d template can extend its own layout. [Templates](docs/reference/templates.md)
+- Templates: `@elseif`, `@unless … @endunless`, `@forelse … @empty … @endforelse`, and conditions combining `!`, `&&`, `||` and parentheses with comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) against paths or literals. `@foreach` iterates objects and binds keys with `items as key => item`; `loop` adds `count`, `remaining`, `even`, `odd` and `depth` to `index`, `iteration`, `first` and `last`. Paths index arrays (`users.0.name`).
+- Templates: filters `upper`, `lower`, `trim`, `capitalize`, `url`, `length`, `join(", ")`, `json` and `default("…")`; `{{- … -}}` / `{!!- … -!!}` whitespace trimming; `{{-- comments --}}`.
+- Templates: `render_strict` errors on a missing interpolation or comparison path and on a `@yield` with neither a section nor a default — the mode for tests. `Templates::check` verifies that every `@include` and `@extends` names a registered template and that no layout chain loops, so a typo fails at startup. `Templates::names` lists the registry.
 
 ### Security
 
@@ -28,6 +40,21 @@ A hardening pass from a full audit of 0.16.0. Several fixes change public APIs; 
 - Kv: `scan_prefix` matches its prefix literally (`%` and `_` are no longer wildcards). Reserved words are rejected as identifiers.
 - PHC iteration counts are bounded to 1,000..=10,000,000.
 
+### Changed
+
+- **BREAKING (json):** `Json::Num` wraps `Number`, not `f64`. Non-RFC-8259 input (`01`, `NaN`, raw control characters) no longer parses. ORM `get_i64` rejects inexact values.
+- **BREAKING (auth/session):** `Sessions::save`/`cookie_for`, `Auth::login`, `Auth::user_id` and `logout_everywhere` return `Result`. `Auth::logout(req, resp)` replaces `logout`/`logout_from`. `Sessions::token(purpose, value, ttl)` and `verify_token(purpose, token)`. `send_password_reset` returns `Result<()>`, `reset_password` takes `&Auth`, `Auth::change_password` takes `ApiTokens::{Keep, Revoke}`, and `Remember::consume` returns `Option<Redeemed>`. **Existing session cookies, remember tokens and outstanding links stop working once on upgrade.**
+- **BREAKING (pg):** SCRAM-only by default; sessions run with `TimeZone=UTC`, `DateStyle=ISO, MDY`, `client_encoding=UTF8`.
+- **BREAKING (http/web):** `Limits` has two new fields. Loose request lines and Host-less HTTP/1.1 are refused. Tool calls must send `content-type: application/json`. `download` serves non-passive types as attachments. `AppError` gains `Forbidden`, and hexagon 5xx bodies are `{"error":"internal error"}`. Form values like `007` stay strings.
+- **BREAKING (template):** other schemes in URL attributes render `about:invalid` (use `{!! !!}` for trusted ones).
+- **BREAKING (actors):** `Supervisor::start()` returns `Result<SupervisorHandle, StartError>`.
+- **BREAKING (orm):** `Kv::with_table` returns `Result`; reserved-word identifiers are rejected.
+- **BREAKING (storage/repl):** `S3Storage::verify_etag` is now `verify_integrity`; `Repl::connect` returns `Result`.
+- `sutegi_projections` gains `failures`, `last_error` and `parked_at` columns (added by `migrate`).
+- Templates: compile, check and render return `TemplateError` instead of `String`. It carries the template name and line of the innermost failure, implements `std::error::Error`, and converts into `String`, so `?` in functions returning `Result<_, String>` keeps compiling. Code that matched on the error string needs `.to_string()`.
+- Templates: rendering borrows from the context instead of cloning each looked-up value — about 9× faster on a 2,000-row page — and compiling is linear in the source length (an 8,000-line template compiled in 452 ms, now 2 ms).
+- The documentation site is now built by Jekyll (just-the-docs) straight from `docs/`, replacing the Svelte site; the Markdown pages are the source. [enekos.github.io/sutegi](https://enekos.github.io/sutegi/)
+
 ### Fixed
 
 - Postgres: **a transaction whose COMMIT the server turned into a ROLLBACK now returns an error** instead of `Ok` with every write lost. The pool rolls back or discards connections a borrower left inside a transaction. Timed-out statements are cancelled on the server (CancelRequest). `Pg::lock` waits under `lock_timeout`. Prepared statements no longer leak when their first execution fails.
@@ -42,34 +69,6 @@ A hardening pass from a full audit of 0.16.0. Several fixes change public APIs; 
 - Validate: schemas with keywords the validator can't enforce are refused at tool registration. Type arrays, `const`, exclusive bounds, `additionalProperties`, item counts, `uniqueItems`, `allOf`/`anyOf`/`oneOf`/`not` and common formats are enforced. NaN and infinity fail numeric rules.
 - pgext: the out-of-memory hook only raises FATAL on the backend thread.
 - REPL: `connect` supports a bearer token (`SUTEGI_TOKEN` in the CLI) and caps responses.
-
-### Changed
-
-- **BREAKING (json):** `Json::Num` wraps `Number`, not `f64`. Non-RFC-8259 input (`01`, `NaN`, raw control characters) no longer parses. ORM `get_i64` rejects inexact values.
-- **BREAKING (auth/session):** `Sessions::save`/`cookie_for`, `Auth::login`, `Auth::user_id` and `logout_everywhere` return `Result`. `Auth::logout(req, resp)` replaces `logout`/`logout_from`. `Sessions::token(purpose, value, ttl)` and `verify_token(purpose, token)`. `send_password_reset` returns `Result<()>`, `reset_password` takes `&Auth`, `Auth::change_password` takes `ApiTokens::{Keep, Revoke}`, and `Remember::consume` returns `Option<Redeemed>`. **Existing session cookies, remember tokens and outstanding links stop working once on upgrade.**
-- **BREAKING (pg):** SCRAM-only by default; sessions run with `TimeZone=UTC`, `DateStyle=ISO, MDY`, `client_encoding=UTF8`.
-- **BREAKING (http/web):** `Limits` has two new fields. Loose request lines and Host-less HTTP/1.1 are refused. Tool calls must send `content-type: application/json`. `download` serves non-passive types as attachments. `AppError` gains `Forbidden`, and hexagon 5xx bodies are `{"error":"internal error"}`. Form values like `007` stay strings.
-- **BREAKING (template):** other schemes in URL attributes render `about:invalid` (use `{!! !!}` for trusted ones).
-- **BREAKING (actors):** `Supervisor::start()` returns `Result<SupervisorHandle, StartError>`.
-- **BREAKING (orm):** `Kv::with_table` returns `Result`; reserved-word identifiers are rejected.
-- **BREAKING (storage/repl):** `S3Storage::verify_etag` is now `verify_integrity`; `Repl::connect` returns `Result`.
-- `sutegi_projections` gains `failures`, `last_error` and `parked_at` columns (added by `migrate`).
-
-### Added
-
-- `sutegi-otel` and the `otel` feature add OpenTelemetry tracing on `std` only: W3C `traceparent` propagation, parent-based and ratio sampling, and batched OTLP/HTTP JSON export configured from the standard `OTEL_*` variables. Requests get server spans named by route, ORM statements get client spans, and queue jobs get producer and consumer spans that continue the dispatching request's trace. Log lines inside a sampled span carry `trace_id` and `span_id`. `/__traces` serves recent spans to agents behind the ops guard. [Tracing guide](docs/TRACING.md)
-- Templates: layouts. `@extends(layout)` renders a layout with the template's `@section(name) … @endsection` blocks (or inline `@section(name, "value")`) in its `@yield(name, "default")` slots. Layouts nest, `@parent` renders the overridden section, partials inside a layout can `@yield`, and an `@include`d template can extend its own layout. [Templates](docs/reference/templates.md)
-- Templates: `@elseif`, `@unless … @endunless`, `@forelse … @empty … @endforelse`, and conditions combining `!`, `&&`, `||` and parentheses with comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) against paths or literals. `@foreach` iterates objects and binds keys with `items as key => item`; `loop` adds `count`, `remaining`, `even`, `odd` and `depth` to `index`, `iteration`, `first` and `last`. Paths index arrays (`users.0.name`).
-- Templates: filters `upper`, `lower`, `trim`, `capitalize`, `url`, `length`, `join(", ")`, `json` and `default("…")`; `{{- … -}}` / `{!!- … -!!}` whitespace trimming; `{{-- comments --}}`.
-- Templates: `render_strict` errors on a missing interpolation or comparison path and on a `@yield` with neither a section nor a default — the mode for tests. `Templates::check` verifies that every `@include` and `@extends` names a registered template and that no layout chain loops, so a typo fails at startup. `Templates::names` lists the registry.
-
-### Changed
-
-- Templates: compile, check and render return `TemplateError` instead of `String`. It carries the template name and line of the innermost failure, implements `std::error::Error`, and converts into `String`, so `?` in functions returning `Result<_, String>` keeps compiling. Code that matched on the error string needs `.to_string()`.
-- Templates: rendering borrows from the context instead of cloning each looked-up value — about 9× faster on a 2,000-row page — and compiling is linear in the source length (an 8,000-line template compiled in 452 ms, now 2 ms).
-
-### Fixed
-
 - Templates: a non-ASCII character outside quotes in an `@if` condition (`@if(ñ > 1)`) panicked at compile time.
 
 ## [0.16.0] - 2026-11-23
@@ -335,6 +334,7 @@ The production user-system release: everything Laravel's auth scaffolding does, 
 
 - Performance release (see commit `4f2655f`).
 
+[0.17.0]: https://github.com/enekos/sutegi/compare/v0.16.0...v0.17.0
 [0.10.0]: https://github.com/enekos/sutegi/compare/v0.9.0...v0.10.0
 [0.5.1]: https://github.com/enekos/sutegi/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/enekos/sutegi/releases/tag/v0.5.0

@@ -11,7 +11,7 @@ With Rust 1.100 or newer, add Sutegi to a binary crate.
 
 ```toml
 [dependencies]
-sutegi = "0.16"
+sutegi = "0.17"
 ```
 
 ```rust
@@ -34,8 +34,8 @@ for WebSockets. For a service that only needs the HTTP core, set
 To write a function that runs inside PostgreSQL, use the companion
 [sutegi-pgext crate](https://crates.io/crates/sutegi-pgext).
 
-[Tutorial](https://github.com/enekos/sutegi/blob/v0.16.0/docs/TUTORIAL.md) ·
-[Feature reference](https://docs.rs/sutegi/0.16.0/sutegi/) ·
-[Agent API](https://github.com/enekos/sutegi/blob/v0.16.0/AGENTS.md)
+[Tutorial](https://github.com/enekos/sutegi/blob/v0.17.0/docs/TUTORIAL.md) ·
+[Feature reference](https://docs.rs/sutegi/0.17.0/sutegi/) ·
+[Agent API](https://github.com/enekos/sutegi/blob/v0.17.0/AGENTS.md)
 
 MIT © 2026 Eneko Sarasola

@@ -9,7 +9,7 @@ authors.workspace = true
 description = "Validate request fields and JSON Schema constraints in Sutegi and return structured, field-level errors."
 
 [dependencies]
-sutegi-json = { path = "../sutegi-json", version = "0.16.0" }
+sutegi-json = { path = "../sutegi-json", version = "0.17.0" }
 
 [lints]
 workspace = true

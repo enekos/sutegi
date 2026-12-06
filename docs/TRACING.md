@@ -5,7 +5,7 @@ without adding a dependency: W3C trace context, sampling, and batched
 OTLP/HTTP JSON export, all on `std`.
 
 ```toml
-sutegi = { version = "0.16", features = ["otel", "sqlite", "queue"] }
+sutegi = { version = "0.17", features = ["otel", "sqlite", "queue"] }
 ```
 
 ```rust
