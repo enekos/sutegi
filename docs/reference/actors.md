@@ -61,7 +61,8 @@ flowchart TD
 - **Bounded mailbox** (default 1024): a full mailbox fails `tell` fast with `TellError::Full(msg)` and hands the message back, so backpressure is explicit rather than a hidden unbounded queue.
 - **Let it crash.** A panic in a callback kills only that actor and is reported as `ExitReason::Crashed`. Exit reasons follow Erlang (`Normal`, `Shutdown`, `Killed`, `Crashed`, `Error`). Lifecycle hooks `started(ctx)` / `stopped(&reason, ctx)` run on every (re)start and exit.
 - **Handles don't keep actors alive**: an actor runs until it stops, crashes or is stopped, and `/__actors` lists every live one.
-- **Deterministic tests**: `ActorRuntime::deterministic(seed)` runs only when driven, in a seeded order, so a failing interleaving replays.
+- **Timers and requests**: `send_after` (one timer thread per runtime), `ctx.request` for a non-blocking call whose outcome arrives as a message, `ctx.set_idle_timeout` + `Actor::idle` to expire quiet actors, and `Flow::Hibernate` to give back buffers. `ask` inside a handler is refused with `AskError::WouldBlock`.
+- **Deterministic tests**: `ActorRuntime::deterministic(seed)` runs only when driven, in a seeded order, on a virtual clock (`rt.advance`), so a failing interleaving replays.
 - `App::actors(runtime)` mounts `GET /__actors`: scheduler counters plus state, mailbox depth and message count per actor — the Observer-lite half of the agent contract, `ops_guard`-gated like the rest.
 
 > [!WARNING]

@@ -23,8 +23,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use crate::mailbox::{Mailbox, Push, Signal};
-use crate::reply::{ReplyTo, Slot};
+use crate::reply::{Deliver, ReplyTo, Slot};
 use crate::runtime::{Inner, Place, Runnable};
+use crate::timers::TimerRef;
 use crate::{
     Actor, ActorState, ActorStatus, AskError, ExitReason, Flow, Opts, Pid, TellError, panic_message,
 };
@@ -50,6 +51,60 @@ struct Live<A: Actor> {
     batch: VecDeque<A::Msg>,
     signals: VecDeque<Signal>,
     started: bool,
+    /// Bumped by every turn that handled a message; an idle timer only
+    /// fires if none has since it was armed, and fires once per quiet
+    /// spell (it stays `armed` until the next message).
+    idle_gen: u64,
+    /// The generation the pending idle timer was armed for.
+    armed: Option<u64>,
+}
+
+/// What one turn did, and how it ended.
+#[derive(Default)]
+struct Turn {
+    took: usize,
+    handled: usize,
+    hibernate: bool,
+    exit: Option<ExitReason>,
+}
+
+impl Turn {
+    fn follow(&mut self, flow: std::thread::Result<Flow>) {
+        match flow {
+            Ok(Flow::Continue) => {}
+            Ok(Flow::Hibernate) => self.hibernate = true,
+            Ok(Flow::Stop(reason)) => self.exit = Some(reason),
+            Err(panic) => self.exit = Some(ExitReason::Crashed(panic_message(&panic))),
+        }
+    }
+}
+
+impl<A: Actor> Live<A> {
+    /// Act on queued signals: a stop ends the turn; an idle timer that is
+    /// still current runs `Actor::idle`.
+    fn apply_signals(&mut self, turn: &mut Turn) {
+        while let Some(signal) = self.signals.pop_front() {
+            match signal {
+                Signal::Stop(reason) => {
+                    turn.exit = Some(reason);
+                    self.signals.clear();
+                    return;
+                }
+                Signal::Idle(generation) => {
+                    if self.armed != Some(generation) || generation != self.idle_gen {
+                        continue;
+                    }
+                    let Live { actor, ctx, .. } = self;
+                    let flow = catch_unwind(AssertUnwindSafe(|| actor.idle(ctx)));
+                    turn.follow(flow);
+                    if turn.exit.is_some() {
+                        self.signals.clear();
+                        return;
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(crate) struct Process<A: Actor> {
@@ -70,6 +125,8 @@ pub(crate) struct Process<A: Actor> {
 /// The typed sending side of a process, what [`ActorRef`] holds.
 pub(crate) trait Endpoint<M>: Send + Sync {
     fn tell(&self, msg: M) -> Result<(), TellError<M>>;
+    /// Tell past the mailbox capacity (timers, `request` outcomes).
+    fn force_tell(&self, msg: M) -> Result<(), TellError<M>>;
     fn signal(&self, signal: Signal);
     fn pid(&self) -> Pid;
     fn status(&self) -> ActorStatus;
@@ -91,10 +148,13 @@ pub(crate) fn spawn<A: Actor>(rt: &Arc<Inner>, actor: A, opts: Opts) -> ActorRef
                 me: me.clone(),
                 pid,
                 rt: Arc::clone(rt),
+                idle_timeout: None,
             },
             batch: VecDeque::new(),
             signals: VecDeque::new(),
             started: false,
+            idle_gen: 0,
+            armed: None,
         })),
         messages: AtomicU64::new(0),
         exit: Mutex::new(ExitState::default()),
@@ -141,6 +201,21 @@ impl<A: Actor> Process<A> {
         }
     }
 
+    fn arm_idle(&self, after: Duration, generation: u64) {
+        if let Some(live) = self.live().as_mut() {
+            live.armed = Some(generation);
+        }
+        let me = self.me.clone();
+        self.rt.timers().after(
+            after,
+            Box::new(move || {
+                if let Some(me) = me.upgrade() {
+                    Endpoint::signal(&*me, Signal::Idle(generation));
+                }
+            }),
+        );
+    }
+
     fn terminate(&self, live: Live<A>, reason: ExitReason) {
         let Live {
             mut actor,
@@ -178,61 +253,63 @@ impl<A: Actor> Runnable for Process<A> {
             self.sched.store(DEAD, Ordering::Release);
             return;
         };
-        let Live {
-            actor,
-            ctx,
-            batch,
-            signals,
-            started,
-        } = live;
-        let mut exit = None;
-        if !*started {
-            *started = true;
+        let mut turn = Turn::default();
+        if !live.started {
+            live.started = true;
+            let Live { actor, ctx, .. } = live;
             if let Err(panic) = catch_unwind(AssertUnwindSafe(|| actor.started(ctx))) {
-                exit = Some(ExitReason::Crashed(panic_message(&panic)));
+                turn.exit = Some(ExitReason::Crashed(panic_message(&panic)));
             }
         }
-        let mut handled = 0;
-        let mut took = 0;
-        if exit.is_none() {
-            self.mailbox.take(batch, signals, rt.budget());
-            took = batch.len();
-            if let Some(Signal::Stop(reason)) = signals.pop_front() {
-                exit = Some(reason);
-            }
-            signals.clear();
+        if turn.exit.is_none() {
+            self.mailbox
+                .take(&mut live.batch, &mut live.signals, rt.budget());
+            turn.took = live.batch.len();
+            live.apply_signals(&mut turn);
         }
-        while exit.is_none() {
+        while turn.exit.is_none() {
             // Signals overtake queued messages, even ones already batched.
-            if handled > 0 {
-                self.mailbox.take_signals(signals);
-                if let Some(Signal::Stop(reason)) = signals.pop_front() {
-                    exit = Some(reason);
+            if turn.handled > 0 && self.mailbox.has_signals() {
+                self.mailbox.take_signals(&mut live.signals);
+                live.apply_signals(&mut turn);
+                if turn.exit.is_some() {
                     break;
                 }
             }
-            let Some(msg) = batch.pop_front() else {
+            let Some(msg) = live.batch.pop_front() else {
                 break;
             };
-            handled += 1;
-            match catch_unwind(AssertUnwindSafe(|| actor.handle(msg, ctx))) {
-                Ok(Flow::Continue) => {}
-                Ok(Flow::Stop(reason)) => exit = Some(reason),
-                Err(panic) => exit = Some(ExitReason::Crashed(panic_message(&panic))),
-            }
+            turn.handled += 1;
+            let Live { actor, ctx, .. } = live;
+            let flow = catch_unwind(AssertUnwindSafe(|| actor.handle(msg, ctx)));
+            turn.follow(flow);
         }
-        self.messages.fetch_add(handled as u64, Ordering::Relaxed);
-        if let Some(reason) = exit {
+        self.messages
+            .fetch_add(turn.handled as u64, Ordering::Relaxed);
+        if let Some(reason) = turn.exit {
             let live = guard.take().expect("live actor checked above");
             drop(guard);
             self.terminate(live, reason);
             return;
         }
+        if turn.handled > 0 {
+            live.idle_gen += 1;
+        }
+        if turn.hibernate {
+            live.batch = VecDeque::new();
+            live.signals = VecDeque::new();
+            self.mailbox.shrink();
+        }
+        let idle_timer = live
+            .ctx
+            .idle_timeout
+            .filter(|_| live.armed != Some(live.idle_gen))
+            .map(|after| (after, live.idle_gen));
         drop(guard);
-        self.mailbox.release(handled);
-        // A short batch means the channel was empty when we looked; anything
+        self.mailbox.release(turn.handled);
+        // A short batch means the queue was empty when we looked; anything
         // sent since then notifies us (NOTIFIED below, or IDLE -> SCHEDULED).
-        if took == rt.budget() || self.mailbox.has_signals() {
+        if turn.took == rt.budget() || self.mailbox.has_signals() {
             self.sched.store(SCHEDULED, Ordering::Release);
             rt.schedule(self, Place::Back);
             return;
@@ -245,6 +322,10 @@ impl<A: Actor> Runnable for Process<A> {
             // NOTIFIED: a message landed after `take` looked.
             self.sched.store(SCHEDULED, Ordering::Release);
             rt.schedule(self, Place::Back);
+            return;
+        }
+        if let Some((after, generation)) = idle_timer {
+            self.arm_idle(after, generation);
         }
     }
 
@@ -282,6 +363,16 @@ impl<A: Actor> Endpoint<A::Msg> for Process<A> {
             }
             Push::Full(msg) => Err(TellError::Full(msg)),
             Push::Closed(msg) => Err(TellError::Dead(msg)),
+        }
+    }
+
+    fn force_tell(&self, msg: A::Msg) -> Result<(), TellError<A::Msg>> {
+        match self.mailbox.push_force(msg) {
+            Push::Accepted => {
+                self.notify(Place::Next);
+                Ok(())
+            }
+            Push::Full(msg) | Push::Closed(msg) => Err(TellError::Dead(msg)),
         }
     }
 
@@ -365,14 +456,18 @@ impl<M: Send + 'static> ActorRef<M> {
     /// for the reply. Fails fast with [`AskError::NoReply`] if the actor
     /// drops the token (or dies holding it).
     ///
-    /// Blocks the calling thread. From inside an actor on the same runtime
-    /// that holds a scheduler thread for the duration — on a one-worker
-    /// runtime, asking an actor that needs that worker times out.
+    /// Blocks the calling thread, so it is refused from inside a handler
+    /// with [`AskError::WouldBlock`]: a blocked handler holds a scheduler
+    /// thread. Handlers use [`Ctx::request`], which delivers the reply as a
+    /// message instead.
     pub fn ask<R: Send + 'static>(
         &self,
         make: impl FnOnce(ReplyTo<R>) -> M,
         timeout: Duration,
     ) -> Result<R, AskError> {
+        if crate::runtime::in_actor() {
+            return Err(AskError::WouldBlock);
+        }
         let slot = Slot::new();
         self.tell(make(ReplyTo::new(Arc::clone(&slot))))
             .map_err(|err| match err {
@@ -390,7 +485,6 @@ impl<M: Send + 'static> ActorRef<M> {
                 }
             }
         }
-        rt.spill_next();
         slot.wait(timeout)
     }
 
@@ -399,6 +493,19 @@ impl<M: Send + 'static> ActorRef<M> {
     /// [`AskError::NoReply`]). Never blocks.
     pub fn stop(&self) {
         self.proc.signal(Signal::Stop(ExitReason::Shutdown));
+    }
+
+    /// Deliver `msg` after `delay`. Timer messages bypass the mailbox
+    /// capacity; cancel with the returned [`TimerRef`].
+    pub fn send_after(&self, delay: Duration, msg: M) -> TimerRef {
+        let to = self.clone();
+        self.proc.rt().timers().after(
+            delay,
+            Box::new(move || {
+                // A dead target simply misses its timer.
+                let _dead = to.proc.force_tell(msg);
+            }),
+        )
     }
 
     /// Like [`ActorRef::stop`] with [`ExitReason::Killed`].
@@ -429,6 +536,7 @@ pub struct Ctx<A: Actor> {
     me: Weak<Process<A>>,
     pid: Pid,
     rt: Arc<Inner>,
+    idle_timeout: Option<Duration>,
 }
 
 impl<A: Actor> std::fmt::Debug for Ctx<A> {
@@ -449,6 +557,63 @@ impl<A: Actor> Ctx<A> {
 
     pub fn pid(&self) -> Pid {
         self.pid
+    }
+
+    /// Deliver `msg` to this actor after `delay` (`Process.send_after`).
+    pub fn send_after(&self, delay: Duration, msg: A::Msg) -> TimerRef {
+        self.myself().send_after(delay, msg)
+    }
+
+    /// Call `Actor::idle` once no message has arrived for `after` — reset
+    /// by every turn, like a GenServer timeout. `None` turns it off.
+    pub fn set_idle_timeout(&mut self, after: Option<Duration>) {
+        self.idle_timeout = after;
+    }
+
+    /// Ask `to` without blocking: the outcome — the reply, or why there is
+    /// none (`Full`, `Dead`, `NoReply`, `Timeout`) — comes back as a message
+    /// built by `wrap`, exactly once. The `gen_server:send_request` pattern.
+    pub fn request<M, R>(
+        &self,
+        to: &ActorRef<M>,
+        make: impl FnOnce(ReplyTo<R>) -> M,
+        timeout: Duration,
+        wrap: impl FnOnce(Result<R, AskError>) -> A::Msg + Send + 'static,
+    ) where
+        M: Send + 'static,
+        R: Send + 'static,
+    {
+        let me = self.myself();
+        let deliver = Deliver::new(move |outcome| {
+            // A dead requester has nobody to tell.
+            let _dead = me.proc.force_tell(wrap(outcome));
+        });
+        let timer = self.rt.timers().after(
+            timeout,
+            Box::new({
+                let deliver = Arc::clone(&deliver);
+                move || deliver.fire(Err(AskError::Timeout))
+            }),
+        );
+        let cancel = timer.clone();
+        let guarded = Deliver::new({
+            let deliver = Arc::clone(&deliver);
+            move |outcome| {
+                cancel.cancel();
+                deliver.fire(outcome);
+            }
+        });
+        if let Err(err) = to.tell(make(ReplyTo::deliver(Arc::clone(&guarded)))) {
+            let failure = if err.is_full() {
+                AskError::Full
+            } else {
+                AskError::Dead
+            };
+            // Report the send failure before the returned message drops its
+            // ReplyTo, which would otherwise report NoReply first.
+            guarded.fire(Err(failure));
+            drop(err);
+        }
     }
 
     /// Spawn an actor on this actor's runtime.

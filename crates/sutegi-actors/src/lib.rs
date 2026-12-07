@@ -49,6 +49,7 @@ mod process;
 mod reply;
 mod runtime;
 mod supervisor;
+mod timers;
 
 pub use process::{ActorRef, Ctx};
 pub use reply::ReplyTo;
@@ -57,6 +58,7 @@ pub use supervisor::{
     ChildSpec, ChildStatus, Restart, StartError, Strategy, Supervisor, SupervisorHandle,
     SupervisorState, SupervisorStatus,
 };
+pub use timers::TimerRef;
 
 use std::fmt;
 use std::sync::Arc;
@@ -75,6 +77,13 @@ pub trait Actor: Sized + Send + 'static {
     /// Handle one message. A panic here crashes this actor only.
     fn handle(&mut self, msg: Self::Msg, ctx: &mut Ctx<Self>) -> Flow;
 
+    /// No message arrived within the timeout set by
+    /// [`Ctx::set_idle_timeout`]. A session actor returns [`Flow::stop`]
+    /// here to expire.
+    fn idle(&mut self, _ctx: &mut Ctx<Self>) -> Flow {
+        Flow::Continue
+    }
+
     /// Runs once on exit, after the last message. Release resources here.
     fn stopped(&mut self, _reason: &ExitReason, _ctx: &mut Ctx<Self>) {}
 }
@@ -85,6 +94,9 @@ pub trait Actor: Sized + Send + 'static {
 pub enum Flow {
     /// Keep running.
     Continue,
+    /// Keep running, but give back the buffers this actor's turns grew —
+    /// for an actor about to sit idle for a long time after a burst.
+    Hibernate,
     /// Exit with this reason; queued messages are dropped.
     Stop(ExitReason),
 }
@@ -267,6 +279,9 @@ pub enum AskError {
     /// The actor dropped the [`ReplyTo`] without answering, or exited with
     /// the request still queued.
     NoReply,
+    /// Called from inside a handler, where blocking would hold a scheduler
+    /// thread; use [`Ctx::request`].
+    WouldBlock,
 }
 
 impl fmt::Display for AskError {
@@ -276,6 +291,7 @@ impl fmt::Display for AskError {
             AskError::Dead => "actor has exited",
             AskError::Timeout => "no reply before the timeout",
             AskError::NoReply => "actor dropped the request without replying",
+            AskError::WouldBlock => "ask from inside a handler would block; use Ctx::request",
         })
     }
 }

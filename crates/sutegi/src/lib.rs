@@ -493,7 +493,7 @@ pub mod prelude {
         Actor, ActorRef, ActorState, ActorStatus, AskError, ChildSpec, ChildStatus,
         Config as ActorConfig, Ctx as ActorCtx, ExitReason, Flow, Opts as ActorOpts, Pid, ReplyTo,
         Restart, Runtime as ActorRuntime, StartError, Strategy, Supervisor, SupervisorHandle,
-        SupervisorState, SupervisorStatus, TellError,
+        SupervisorState, SupervisorStatus, TellError, TimerRef,
     };
 
     #[cfg(feature = "presence")]

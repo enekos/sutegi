@@ -74,32 +74,77 @@ impl<R> Slot<R> {
     }
 }
 
-/// The reply half of an `ask`. Hand it to the actor inside the message and
-/// call [`ReplyTo::reply`] once — now, or later from another message. Dropping
-/// it unanswered (including when the actor dies with it queued) fails the
-/// asker with [`AskError::NoReply`] immediately rather than at its timeout.
-#[must_use = "the asker waits until this is replied to or dropped"]
+/// The one delivery of a `request`'s outcome as a message: whichever comes
+/// first — reply, dropped token, send failure or timeout — takes it.
+type DeliverFn<R> = Box<dyn FnOnce(Result<R, AskError>) + Send>;
+
+pub(crate) struct Deliver<R> {
+    to: Mutex<Option<DeliverFn<R>>>,
+}
+
+impl<R> Deliver<R> {
+    pub(crate) fn new(to: impl FnOnce(Result<R, AskError>) + Send + 'static) -> Arc<Deliver<R>> {
+        Arc::new(Deliver {
+            to: Mutex::new(Some(Box::new(to))),
+        })
+    }
+
+    pub(crate) fn fire(&self, outcome: Result<R, AskError>) {
+        let to = self
+            .to
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(to) = to {
+            to(outcome);
+        }
+    }
+}
+
+enum Target<R> {
+    Slot(Arc<Slot<R>>),
+    Deliver(Arc<Deliver<R>>),
+}
+
+/// The reply half of an `ask` or `request`. Hand it to the actor inside the
+/// message and call [`ReplyTo::reply`] once — now, or later from another
+/// message. Dropping it unanswered (including when the actor dies with it
+/// queued) fails the caller with [`AskError::NoReply`] immediately rather
+/// than at its timeout.
+#[must_use = "the caller waits until this is replied to or dropped"]
 pub struct ReplyTo<R> {
-    slot: Option<Arc<Slot<R>>>,
+    target: Option<Target<R>>,
 }
 
 impl<R> ReplyTo<R> {
     pub(crate) fn new(slot: Arc<Slot<R>>) -> ReplyTo<R> {
-        ReplyTo { slot: Some(slot) }
+        ReplyTo {
+            target: Some(Target::Slot(slot)),
+        }
     }
 
-    /// Send the answer. A no-op if the asker already timed out.
+    pub(crate) fn deliver(to: Arc<Deliver<R>>) -> ReplyTo<R> {
+        ReplyTo {
+            target: Some(Target::Deliver(to)),
+        }
+    }
+
+    /// Send the answer. A no-op if the caller already timed out.
     pub fn reply(mut self, value: R) {
-        if let Some(slot) = self.slot.take() {
-            slot.settle(State::Ready(value));
+        match self.target.take() {
+            Some(Target::Slot(slot)) => slot.settle(State::Ready(value)),
+            Some(Target::Deliver(to)) => to.fire(Ok(value)),
+            None => {}
         }
     }
 }
 
 impl<R> Drop for ReplyTo<R> {
     fn drop(&mut self) {
-        if let Some(slot) = self.slot.take() {
-            slot.settle(State::Abandoned);
+        match self.target.take() {
+            Some(Target::Slot(slot)) => slot.settle(State::Abandoned),
+            Some(Target::Deliver(to)) => to.fire(Err(AskError::NoReply)),
+            None => {}
         }
     }
 }

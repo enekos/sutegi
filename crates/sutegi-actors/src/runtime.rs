@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use sutegi_json::Json;
 
 use crate::process::{self, ActorRef};
+use crate::timers::Timers;
 use crate::{Actor, ActorState, ActorStatus, Opts, Pid};
 
 /// Consecutive next-slot runs before a worker must take from its queue.
@@ -51,6 +52,12 @@ static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 thread_local! {
     /// (runtime id, worker index) of the runtime this thread is running.
     static CURRENT: Cell<(u64, usize)> = const { Cell::new((0, NOT_A_WORKER)) };
+}
+
+/// True on a thread that is running actors (of any runtime) right now:
+/// blocking there would hold a scheduler thread.
+pub(crate) fn in_actor() -> bool {
+    CURRENT.get().1 != NOT_A_WORKER
 }
 
 /// One schedulable actor, type-erased.
@@ -144,6 +151,8 @@ pub struct RuntimeStats {
     pub actors: usize,
     /// Runnable actors waiting in queues (next slots excluded).
     pub queued: usize,
+    /// Pending timers (a cancelled one counts until its deadline).
+    pub timers: usize,
     /// Workers parked for lack of work.
     pub idle_workers: usize,
 }
@@ -242,6 +251,17 @@ impl Runtime {
         turns
     }
 
+    /// Deterministic runtimes only: move the virtual clock forward by `by`,
+    /// fire the timers that came due, and run until idle. Returns how many
+    /// turns ran. Time never moves on its own on such a runtime.
+    pub fn advance(&self, by: std::time::Duration) -> usize {
+        if !self.inner().is_deterministic() {
+            return 0;
+        }
+        self.inner().timers.advance(by);
+        self.run_until_idle()
+    }
+
     /// Status of every live actor, ordered by pid.
     pub fn snapshot(&self) -> Vec<ActorStatus> {
         let mut all: Vec<ActorStatus> = self
@@ -265,6 +285,7 @@ impl Runtime {
                     ("workers", Json::int(stats.workers as i64)),
                     ("actors", Json::int(stats.actors as i64)),
                     ("queued", Json::int(stats.queued as i64)),
+                    ("timers", Json::int(stats.timers as i64)),
                     ("idle_workers", Json::int(stats.idle_workers as i64)),
                 ]),
             ),
@@ -281,6 +302,7 @@ impl Runtime {
             workers: inner.locals.len(),
             actors: inner.table.len(),
             queued: inner.queued.load(Ordering::Relaxed),
+            timers: inner.timers.len(),
             idle_workers: inner.idle.load(Ordering::Relaxed),
         }
     }
@@ -425,6 +447,7 @@ pub(crate) struct Inner {
     /// Present on a deterministic runtime: the xorshift state that picks the
     /// next task.
     rng: Option<Mutex<u64>>,
+    timers: Arc<Timers>,
 }
 
 impl Inner {
@@ -453,7 +476,12 @@ impl Inner {
             shutdown_timeout: config.shutdown_timeout,
             next_pid: AtomicU64::new(1),
             rng: seed.map(|s| Mutex::new(s | 1)),
+            timers: Timers::new(seed.is_some()),
         }
+    }
+
+    pub(crate) fn timers(&self) -> &Arc<Timers> {
+        &self.timers
     }
 
     pub(crate) fn budget(&self) -> usize {
@@ -489,7 +517,7 @@ impl Inner {
 
     /// True when the calling thread is running this runtime's actors (a
     /// worker, or the driver of a deterministic runtime).
-    pub(crate) fn on_scheduler(&self) -> bool {
+    fn on_scheduler(&self) -> bool {
         let (rt, w) = CURRENT.get();
         rt == self.id && w != NOT_A_WORKER
     }
@@ -525,26 +553,6 @@ impl Inner {
             self.queued.fetch_add(1, Ordering::SeqCst);
             self.notify_one();
         }
-    }
-
-    /// Move this worker's next-slot task to its queue, where other workers
-    /// can steal it. Called before the worker blocks (an `ask` from inside a
-    /// handler): otherwise the task it just sent to — sitting in the slot only
-    /// this worker runs — would wait for the very call that waits on it.
-    pub(crate) fn spill_next(&self) {
-        let Some(w) = self.current_worker() else {
-            return;
-        };
-        let mut local = self.locals[w]
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(task) = local.next.take() else {
-            return;
-        };
-        local.queue.push_back(task);
-        drop(local);
-        self.queued.fetch_add(1, Ordering::SeqCst);
-        self.notify_one();
     }
 
     fn sleepers(&self) -> MutexGuard<'_, Vec<Thread>> {
@@ -745,6 +753,7 @@ impl Inner {
             return;
         }
         self.phase.store(PHASE_STOPPING, Ordering::Release);
+        self.timers.shutdown();
         for task in self.table.all() {
             task.shutdown();
         }
