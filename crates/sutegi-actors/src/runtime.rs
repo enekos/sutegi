@@ -18,12 +18,13 @@
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use sutegi_json::Json;
 
+use crate::blocking::{BlockingPool, Job};
 use crate::mailbox::Signal;
 use crate::process::{self, ActorRef, ExitHook};
 use crate::timers::Timers;
@@ -47,6 +48,12 @@ const PHASE_STOPPED: u8 = 2;
 const NOT_A_WORKER: usize = usize::MAX;
 /// Marks the thread driving a deterministic runtime.
 const DRIVER: usize = usize::MAX - 1;
+/// Marks a blocking-pool thread: blocking is allowed there.
+const BLOCKING: usize = usize::MAX - 2;
+/// Marks a watchdog helper standing in for stuck workers.
+const HELPER: usize = usize::MAX - 3;
+/// How long a helper with nothing to do waits before it retires.
+const HELPER_LINGER: Duration = Duration::from_millis(50);
 
 static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -58,7 +65,8 @@ thread_local! {
 /// True on a thread that is running actors (of any runtime) right now:
 /// blocking there would hold a scheduler thread.
 pub(crate) fn in_actor() -> bool {
-    CURRENT.get().1 != NOT_A_WORKER
+    let w = CURRENT.get().1;
+    w != NOT_A_WORKER && w != BLOCKING
 }
 
 /// One schedulable actor, type-erased.
@@ -72,6 +80,10 @@ pub(crate) trait Runnable: Send + Sync {
     fn signal(&self, signal: Signal);
     /// Run `hook` once on exit (at once if already exited).
     fn on_exit(&self, hook: ExitHook);
+    /// Runs on the blocking pool rather than a scheduler worker.
+    fn is_blocking(&self) -> bool;
+    /// The watchdog caught a turn of this actor running past its threshold.
+    fn note_long_turn(&self);
 }
 
 pub(crate) type Task = Arc<dyn Runnable>;
@@ -93,6 +105,8 @@ pub struct Config {
     spin: Duration,
     name: String,
     shutdown_timeout: Duration,
+    blocking_threads: usize,
+    watchdog: Option<Duration>,
 }
 
 impl Default for Config {
@@ -101,6 +115,8 @@ impl Default for Config {
             workers: std::thread::available_parallelism().map_or(4, |n| n.get()),
             budget: 64,
             spin: Duration::from_micros(50),
+            blocking_threads: 64,
+            watchdog: Some(Duration::from_millis(20)),
             name: "actors".to_string(),
             shutdown_timeout: Duration::from_secs(5),
         }
@@ -134,6 +150,22 @@ impl Config {
         self
     }
 
+    /// Cap on blocking-pool threads (default 64, minimum 1): blocking
+    /// actors and `spawn_blocking` jobs past it wait for a free thread.
+    pub fn blocking_threads(mut self, n: usize) -> Config {
+        self.blocking_threads = n.max(1);
+        self
+    }
+
+    /// Turns longer than this count as long (`long_turns` in status), and
+    /// the watchdog moves the stuck worker's queued actors to where other
+    /// workers can run them — adding a helper thread when every worker is
+    /// stuck. Default 20 ms; `None` turns the watchdog thread off.
+    pub fn watchdog(mut self, threshold: Option<Duration>) -> Config {
+        self.watchdog = threshold;
+        self
+    }
+
     /// Prefix for worker thread names (`<name>-<i>`).
     pub fn name(mut self, name: &str) -> Config {
         self.name = name.to_string();
@@ -159,6 +191,13 @@ pub struct RuntimeStats {
     pub timers: usize,
     /// Workers parked for lack of work.
     pub idle_workers: usize,
+    /// Live blocking-pool threads, and jobs waiting for one.
+    pub blocking_threads: usize,
+    pub blocking_queued: usize,
+    /// Turns the watchdog caught running past its threshold.
+    pub long_turns: u64,
+    /// Helper threads standing in for stuck workers right now.
+    pub helpers: usize,
 }
 
 /// An actor runtime: a pool of scheduler threads and the table of every
@@ -215,6 +254,17 @@ impl Runtime {
             joins.push(join);
         }
         *inner.joins.lock().unwrap_or_else(PoisonError::into_inner) = joins;
+        if let Some(threshold) = inner.watchdog {
+            let weak = Arc::downgrade(&inner);
+            let watchdog = std::thread::Builder::new()
+                .name(format!("{}-watchdog", config.name))
+                .spawn(move || watchdog_loop(&weak, threshold))
+                .expect("spawn actor watchdog thread");
+            *inner
+                .watchdog_thread
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(watchdog);
+        }
         Runtime {
             owner: Arc::new(Owner { inner }),
         }
@@ -291,6 +341,10 @@ impl Runtime {
                     ("queued", Json::int(stats.queued as i64)),
                     ("timers", Json::int(stats.timers as i64)),
                     ("idle_workers", Json::int(stats.idle_workers as i64)),
+                    ("blocking_threads", Json::int(stats.blocking_threads as i64)),
+                    ("blocking_queued", Json::int(stats.blocking_queued as i64)),
+                    ("long_turns", Json::int(stats.long_turns as i64)),
+                    ("helpers", Json::int(stats.helpers as i64)),
                 ]),
             ),
             (
@@ -308,6 +362,10 @@ impl Runtime {
             queued: inner.queued.load(Ordering::Relaxed),
             timers: inner.timers.len(),
             idle_workers: inner.idle.load(Ordering::Relaxed),
+            blocking_threads: inner.blocking.threads(),
+            blocking_queued: inner.blocking.queued(),
+            long_turns: inner.long_turns.load(Ordering::Relaxed),
+            helpers: inner.helpers.load(Ordering::Relaxed),
         }
     }
 
@@ -338,6 +396,8 @@ fn status_json(a: &ActorStatus) -> Json {
         ("mailbox_len", Json::int(a.mailbox_len as i64)),
         ("mailbox_cap", Json::int(a.mailbox_cap as i64)),
         ("messages", Json::int(a.messages as i64)),
+        ("long_turns", Json::int(a.long_turns as i64)),
+        ("blocking", Json::Bool(a.blocking)),
     ])
 }
 
@@ -457,12 +517,27 @@ pub(crate) struct Inner {
     rng: Option<Mutex<u64>>,
     timers: Arc<Timers>,
     names: crate::names::Names,
+    blocking: Arc<BlockingPool>,
+    /// Per worker: a turn counter (odd while a turn runs) and which actor
+    /// the turn belongs to, sampled by the watchdog.
+    beats: Box<[Heartbeat]>,
+    long_turns: AtomicU64,
+    helpers: AtomicUsize,
+    watchdog: Option<Duration>,
+    watchdog_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+struct Heartbeat {
+    turn: AtomicU64,
+    pid: AtomicU64,
 }
 
 impl Inner {
     fn new(config: &Config, seed: Option<u64>) -> Inner {
+        let id = NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed);
         Inner {
-            id: NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed),
+            id,
             budget: config.budget,
             spin: config.spin,
             locals: (0..config.workers)
@@ -487,6 +562,14 @@ impl Inner {
             rng: seed.map(|s| Mutex::new(s | 1)),
             timers: Timers::new(seed.is_some()),
             names: crate::names::Names::default(),
+            blocking: BlockingPool::new(config.blocking_threads, config.name.clone(), move || {
+                CURRENT.set((id, BLOCKING));
+            }),
+            beats: (0..config.workers).map(|_| Heartbeat::default()).collect(),
+            long_turns: AtomicU64::new(0),
+            helpers: AtomicUsize::new(0),
+            watchdog: config.watchdog.filter(|_| seed.is_none()),
+            watchdog_thread: Mutex::new(None),
         }
     }
 
@@ -545,7 +628,12 @@ impl Inner {
         rt == self.id && w != NOT_A_WORKER
     }
 
-    pub(crate) fn schedule(&self, task: Task, place: Place) {
+    pub(crate) fn schedule(self: &Arc<Self>, task: Task, place: Place) {
+        if task.is_blocking() && self.rng.is_none() {
+            let rt = Arc::clone(self);
+            self.blocking.submit(Box::new(move || task.run(&rt)));
+            return;
+        }
         let Some(w) = self.current_worker() else {
             self.injector
                 .lock()
@@ -738,6 +826,77 @@ impl Inner {
         None
     }
 
+    /// Run one turn with the watchdog's heartbeat around it: two relaxed
+    /// increments, no clock read.
+    fn run_timed(self: &Arc<Self>, w: usize, task: Task) {
+        let beat = &self.beats[w];
+        beat.pid.store(task.pid().as_u64(), Ordering::Relaxed);
+        beat.turn.fetch_add(1, Ordering::Relaxed);
+        task.run(self);
+        beat.turn.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Move a stuck worker's next slot and queue to the injector, so the
+    /// actors waiting behind its long turn run elsewhere.
+    fn evacuate(&self, w: usize) {
+        let (next, queue) = {
+            let mut local = self.locals[w]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (local.next.take(), std::mem::take(&mut local.queue))
+        };
+        let next_moved = next.is_some();
+        let moved = queue.len() + usize::from(next_moved);
+        if moved == 0 {
+            return;
+        }
+        {
+            let mut injector = self.injector.lock().unwrap_or_else(PoisonError::into_inner);
+            injector.extend(next);
+            injector.extend(queue);
+        }
+        // Queue entries were counted already; the next slot was not.
+        if next_moved {
+            self.queued.fetch_add(1, Ordering::SeqCst);
+        }
+        for _ in 0..moved {
+            self.notify_one();
+        }
+    }
+
+    /// One task from anywhere: the injector, then any worker's queue.
+    fn take_any(&self) -> Option<Task> {
+        if let Some(task) = self
+            .injector
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+        {
+            self.queued.fetch_sub(1, Ordering::SeqCst);
+            return Some(task);
+        }
+        for local in &self.locals {
+            if let Some(task) = local
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .queue
+                .pop_front()
+            {
+                self.queued.fetch_sub(1, Ordering::SeqCst);
+                return Some(task);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn spawn_blocking(&self, job: Job) {
+        if self.rng.is_some() {
+            job();
+        } else {
+            self.blocking.submit(job);
+        }
+    }
+
     /// Deterministic runtimes: run one seeded-random runnable task.
     pub(crate) fn step(self: &Arc<Self>) -> bool {
         let Some(rng) = &self.rng else {
@@ -785,8 +944,22 @@ impl Inner {
         } else if !self.on_scheduler() {
             self.table.wait_empty(self.shutdown_timeout);
         }
+        // After the actors: a blocking actor's stop runs on this pool.
+        self.blocking.shutdown();
         self.phase.store(PHASE_STOPPED, Ordering::Release);
         self.notify_all();
+        let watchdog = self
+            .watchdog_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(watchdog) = watchdog {
+            watchdog.thread().unpark();
+            if watchdog.thread().id() != std::thread::current().id() {
+                // The loop only returns; a panic would be a reported bug.
+                let _joined = watchdog.join();
+            }
+        }
         let joins = std::mem::take(&mut *self.joins.lock().unwrap_or_else(PoisonError::into_inner));
         if !self.on_scheduler() {
             for join in joins {
@@ -814,14 +987,85 @@ fn worker_loop(inner: &Arc<Inner>, w: usize) {
     let mut streak: u32 = 0;
     while inner.phase.load(Ordering::Acquire) != PHASE_STOPPED {
         tick = tick.wrapping_add(1);
-        if let Some(task) = inner.find(w, tick, &mut streak) {
-            task.run(inner);
-            continue;
-        }
-        match inner.search(w, tick, &mut streak) {
-            Some(task) => task.run(inner),
+        let task = match inner.find(w, tick, &mut streak) {
+            Some(task) => Some(task),
+            None => inner.search(w, tick, &mut streak),
+        };
+        match task {
+            Some(task) => inner.run_timed(w, task),
             None => inner.park(),
         }
     }
+    CURRENT.set((0, NOT_A_WORKER));
+}
+
+/// The watchdog (Go's sysmon): every `threshold` it samples each worker's
+/// turn counter. Odd and unchanged since the last sample means one turn has
+/// run for at least `threshold`. A stuck worker's next slot and queue move
+/// to the injector so others can run them; if every worker is stuck, a
+/// helper thread steps in.
+fn watchdog_loop(inner: &Weak<Inner>, threshold: Duration) {
+    let mut seen: Vec<u64> = Vec::new();
+    let mut flagged: Vec<u64> = Vec::new();
+    loop {
+        std::thread::park_timeout(threshold);
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        if inner.phase.load(Ordering::Acquire) == PHASE_STOPPED {
+            return;
+        }
+        seen.resize(inner.beats.len(), 0);
+        flagged.resize(inner.beats.len(), 0);
+        let mut stuck = 0;
+        for (w, beat) in inner.beats.iter().enumerate() {
+            let turn = beat.turn.load(Ordering::Relaxed);
+            let same = std::mem::replace(&mut seen[w], turn) == turn;
+            if turn % 2 == 0 || !same {
+                continue;
+            }
+            stuck += 1;
+            if std::mem::replace(&mut flagged[w], turn) == turn {
+                continue;
+            }
+            inner.long_turns.fetch_add(1, Ordering::Relaxed);
+            let pid = Pid::new(beat.pid.load(Ordering::Acquire));
+            if let Some(task) = inner.lookup(pid) {
+                task.note_long_turn();
+            }
+            inner.evacuate(w);
+        }
+        if stuck == inner.beats.len()
+            && inner.queued.load(Ordering::SeqCst) > 0
+            && inner.helpers.load(Ordering::Acquire) < inner.beats.len()
+        {
+            inner.helpers.fetch_add(1, Ordering::AcqRel);
+            let helper = Arc::clone(&inner);
+            let spawned = std::thread::Builder::new()
+                .name("actors-helper".to_string())
+                .spawn(move || helper_loop(&helper));
+            if spawned.is_err() {
+                inner.helpers.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+/// Run queued actors while workers are stuck; retire once there has been
+/// nothing to do for a while.
+fn helper_loop(inner: &Arc<Inner>) {
+    CURRENT.set((inner.id, HELPER));
+    let mut idle_since = Instant::now();
+    while inner.phase.load(Ordering::Acquire) != PHASE_STOPPED {
+        match inner.take_any() {
+            Some(task) => {
+                task.run(inner);
+                idle_since = Instant::now();
+            }
+            None if idle_since.elapsed() >= HELPER_LINGER => break,
+            None => std::thread::park_timeout(Duration::from_millis(1)),
+        }
+    }
+    inner.helpers.fetch_sub(1, Ordering::AcqRel);
     CURRENT.set((0, NOT_A_WORKER));
 }

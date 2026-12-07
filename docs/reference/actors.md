@@ -67,6 +67,7 @@ flowchart TD
 - **Handles don't keep actors alive**: an actor runs until it stops, crashes or is stopped, and `/__actors` lists every live one.
 - **Links, monitors, names**: `ctx.link` / `spawn_link` / `trap_exits` (Erlang semantics: abnormal exits propagate as `ExitReason::Linked`), `ctx.monitor` → `Actor::down`, and typed registered names (`rt.register`, `rt.whereis`) behind `Addr<M>`, which outlives restarts.
 - **Supervision**: nested trees (`ChildSpec::supervisor`) that escalate, `DynamicSupervisor` for one actor per room or session, `PartitionSupervisor` to shard a hot actor by key.
+- **Blocking work**: `ActorOpts::blocking()` runs an actor on a dirty-scheduler pool where it may block and `ask`; `ctx.spawn_blocking` offloads one call and returns its result as a message. A watchdog counts long turns per actor and moves work off a stuck worker.
 - **Timers and requests**: `send_after` (one timer thread per runtime), `ctx.request` for a non-blocking call whose outcome arrives as a message, `ctx.set_idle_timeout` + `Actor::idle` to expire quiet actors, and `Flow::Hibernate` to give back buffers. `ask` inside a handler is refused with `AskError::WouldBlock`.
 - **Deterministic tests**: `ActorRuntime::deterministic(seed)` runs only when driven, in a seeded order, on a virtual clock (`rt.advance`), so a failing interleaving replays.
 - `App::actors(runtime)` mounts `GET /__actors`: scheduler counters plus state, mailbox depth and message count per actor — the Observer-lite half of the agent contract, `ops_guard`-gated like the rest.
