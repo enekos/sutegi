@@ -45,17 +45,20 @@
 //! with a seeded choice of which runnable actor goes next.
 
 mod mailbox;
+mod names;
 mod process;
 mod reply;
 mod runtime;
 mod supervisor;
 mod timers;
 
+pub use names::{Addr, RegisterError};
 pub use process::{ActorRef, Ctx};
 pub use reply::ReplyTo;
 pub use runtime::{Config, Runtime, RuntimeStats};
 pub use supervisor::{
-    ChildSpec, ChildStatus, Restart, StartError, Strategy, Supervisor, SupervisorHandle,
+    ChildSpec, ChildStatus, DynamicSupervisor, PartitionSupervisor, Partitions, Restart,
+    StartError, Strategy, Supervisor, SupervisorActor, SupervisorHandle, SupervisorMsg,
     SupervisorState, SupervisorStatus,
 };
 pub use timers::TimerRef;
@@ -81,6 +84,19 @@ pub trait Actor: Sized + Send + 'static {
     /// [`Ctx::set_idle_timeout`]. A session actor returns [`Flow::stop`]
     /// here to expire.
     fn idle(&mut self, _ctx: &mut Ctx<Self>) -> Flow {
+        Flow::Continue
+    }
+
+    /// A process this actor monitors ([`Ctx::monitor`]) exited.
+    fn down(&mut self, _down: Down, _ctx: &mut Ctx<Self>) -> Flow {
+        Flow::Continue
+    }
+
+    /// A linked process exited while this actor traps exits
+    /// ([`Ctx::trap_exits`]). Without trapping, a linked process's abnormal
+    /// exit stops this actor with [`ExitReason::Linked`] and a normal one is
+    /// ignored — this callback is never called.
+    fn exit_signal(&mut self, _from: Pid, _reason: ExitReason, _ctx: &mut Ctx<Self>) -> Flow {
         Flow::Continue
     }
 
@@ -123,6 +139,11 @@ pub enum ExitReason {
     Crashed(String),
     /// The actor gave up with an error of its own.
     Error(String),
+    /// A linked process exited abnormally and this actor was not trapping
+    /// exits.
+    Linked { pid: Pid, reason: Box<ExitReason> },
+    /// The process to link or monitor did not exist.
+    NoProc,
 }
 
 impl ExitReason {
@@ -140,6 +161,8 @@ impl fmt::Display for ExitReason {
             ExitReason::Killed => f.write_str("killed"),
             ExitReason::Crashed(msg) => write!(f, "crashed: {msg}"),
             ExitReason::Error(msg) => write!(f, "error: {msg}"),
+            ExitReason::Linked { pid, reason } => write!(f, "linked {pid} exited: {reason}"),
+            ExitReason::NoProc => f.write_str("noproc"),
         }
     }
 }
@@ -162,6 +185,48 @@ impl fmt::Display for Pid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "<{}>", self.0)
     }
+}
+
+/// A monitor set with [`Ctx::monitor`]; [`MonitorRef::demonitor`] stops it.
+#[derive(Clone, Debug)]
+pub struct MonitorRef {
+    id: u64,
+    active: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl MonitorRef {
+    pub(crate) fn new(id: u64) -> MonitorRef {
+        MonitorRef {
+            id,
+            active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// No `down` will be delivered for this monitor after this returns.
+    pub fn demonitor(&self) {
+        self.active
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl PartialEq for MonitorRef {
+    fn eq(&self, other: &MonitorRef) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for MonitorRef {}
+
+/// A monitored process exited: delivered to [`Actor::down`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Down {
+    pub monitor: MonitorRef,
+    pub pid: Pid,
+    pub reason: ExitReason,
 }
 
 /// Scheduling state of a live actor.

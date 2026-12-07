@@ -8,9 +8,9 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::ExitReason;
+use crate::{Down, ExitReason, Pid};
 
 /// A runtime signal. Delivered before any queued message at the start of the
 /// actor's next turn.
@@ -18,6 +18,20 @@ pub(crate) enum Signal {
     Stop(ExitReason),
     /// An idle timer armed after the turn with this generation fired.
     Idle(u64),
+    /// Another process linked to this one; `link` is the shared flag that
+    /// `unlink` (from either side) clears.
+    Link {
+        from: Pid,
+        link: Arc<AtomicBool>,
+    },
+    /// A linked process exited.
+    Exit {
+        from: Pid,
+        reason: ExitReason,
+        link: Arc<AtomicBool>,
+    },
+    /// A monitored process exited.
+    Down(Down),
 }
 
 pub(crate) enum Push<M> {

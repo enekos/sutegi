@@ -59,6 +59,11 @@ impl<R> Slot<R> {
     }
 
     /// Wait on the thread that created the slot.
+    /// Fill the slot (a no-op once filled or abandoned).
+    pub(crate) fn fill(&self, value: R) {
+        self.settle(State::Ready(value));
+    }
+
     pub(crate) fn wait(&self, timeout: Duration) -> Result<R, AskError> {
         let deadline = Instant::now() + timeout;
         loop {

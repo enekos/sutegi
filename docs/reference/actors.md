@@ -24,35 +24,39 @@ let counter = rt.spawn(Counter { n: 0 });
 counter.tell(Msg::Bump)?;                                  // cast; Full(msg) = backpressure
 let n = counter.ask(Msg::Get, Duration::from_secs(1))?;    // call; NoReply if the token is dropped
 
-// OTP-style supervision: the factory re-runs on restart, so a crashed child
-// comes back as a FRESH value, with a new pid.
+// OTP-style supervision. The supervisor is an actor too; a restarted child
+// is a FRESH value with a new pid, so hold its spec's stable Addr.
+let api = ChildSpec::new("flaky-api", || ApiClient::new())
+    .restart(Restart::Transient)            // Permanent | Transient | Temporary
+    .backoff(Duration::from_millis(250));   // a timer, not a sleep
+let api_addr = api.addr();
 let sup = Supervisor::new("pipeline")
     .strategy(Strategy::OneForOne)          // RestForOne | OneForAll
     .intensity(3, Duration::from_secs(5))   // exceeded -> stop all, Failed
     .child(ChildSpec::new("worker-1", || Worker::new()))
-    .child(ChildSpec::new("flaky-api", || ApiClient::new())
-        .restart(Restart::Transient)        // Permanent | Transient | Temporary
-        .backoff(Duration::from_millis(250)))
+    .child(api)
     .start(&rt)?;                           // Err if a factory panics on first start
+api_addr.tell(ApiMsg::Fetch)?;
 
 App::new("myapp").actors(rt.clone()).serve()?;   // GET /__actors
 ```
 
 ```mermaid
 flowchart TD
-    X["child exits: returned Stop, stopped, or panicked"] --> E["exit hook sends pid + reason to the supervisor"]
-    E --> S{"pid of the current generation?"}
+    X["child exits: returned Stop, stopped, or panicked"] --> E["exit hook sends the supervisor a ChildExit message"]
+    E --> S{"pid of a current child?"}
     S -->|no| IG["ignored"]
     S -->|yes| P{"restart policy"}
     P -->|"Temporary, or Transient after a clean exit"| DOWN["child stays down"]
     P -->|"Permanent, or Transient after an abnormal exit"| I{"more than max restarts in window?"}
-    I -->|yes| FAIL["stop every child in reverse order, supervisor Failed"]
-    I -->|no| BO["wait the child's backoff"]
-    BO --> ST{"strategy"}
+    I -->|yes| FAIL["stop every child last-first, waiting for each; exit Error"]
+    I -->|no| ST{"strategy"}
     ST -->|OneForOne| R1["the exited child"]
     ST -->|RestForOne| R2["it and every later sibling"]
     ST -->|OneForAll| R3["every child"]
-    R1 & R2 & R3 --> RS["stop the set in reverse order, restart in start order from the factory"]
+    R1 & R2 & R3 --> STOP["stop the healthy ones in the set last-first, wait for their exits"]
+    STOP --> BO["backoff timer, if any"]
+    BO --> RS["restart the set in start order from the factory"]
 ```
 
 *What the supervisor does with each child exit: restart policy, then the intensity cap, then the strategy picks which children restart.*
@@ -61,6 +65,8 @@ flowchart TD
 - **Bounded mailbox** (default 1024): a full mailbox fails `tell` fast with `TellError::Full(msg)` and hands the message back, so backpressure is explicit rather than a hidden unbounded queue.
 - **Let it crash.** A panic in a callback kills only that actor and is reported as `ExitReason::Crashed`. Exit reasons follow Erlang (`Normal`, `Shutdown`, `Killed`, `Crashed`, `Error`). Lifecycle hooks `started(ctx)` / `stopped(&reason, ctx)` run on every (re)start and exit.
 - **Handles don't keep actors alive**: an actor runs until it stops, crashes or is stopped, and `/__actors` lists every live one.
+- **Links, monitors, names**: `ctx.link` / `spawn_link` / `trap_exits` (Erlang semantics: abnormal exits propagate as `ExitReason::Linked`), `ctx.monitor` → `Actor::down`, and typed registered names (`rt.register`, `rt.whereis`) behind `Addr<M>`, which outlives restarts.
+- **Supervision**: nested trees (`ChildSpec::supervisor`) that escalate, `DynamicSupervisor` for one actor per room or session, `PartitionSupervisor` to shard a hot actor by key.
 - **Timers and requests**: `send_after` (one timer thread per runtime), `ctx.request` for a non-blocking call whose outcome arrives as a message, `ctx.set_idle_timeout` + `Actor::idle` to expire quiet actors, and `Flow::Hibernate` to give back buffers. `ask` inside a handler is refused with `AskError::WouldBlock`.
 - **Deterministic tests**: `ActorRuntime::deterministic(seed)` runs only when driven, in a seeded order, on a virtual clock (`rt.advance`), so a failing interleaving replays.
 - `App::actors(runtime)` mounts `GET /__actors`: scheduler counters plus state, mailbox depth and message count per actor — the Observer-lite half of the agent contract, `ops_guard`-gated like the rest.

@@ -153,20 +153,57 @@ rt.run_until_idle();
 assert_eq!(counter.ask(Msg::Get, Duration::ZERO)?, 1);
 ```
 
-## Supervision trees
+## Links, monitors and names
 
 ```rust
+// Inside a handler:
+ctx.link(other.pid());              // die together (abnormal exits only)
+let worker = ctx.spawn_link(Worker::new());
+ctx.trap_exits(true);               // ... or receive them in Actor::exit_signal
+let m = ctx.monitor(db.pid());      // one-way: Actor::down gets a Down
+m.demonitor();
+
+// Anywhere:
+let addr = rt.register("cache", &cache)?;      // Addr<CacheMsg>
+rt.whereis::<CacheMsg>("cache");               // Option<ActorRef<CacheMsg>>
+addr.tell(CacheMsg::Put(k, v))?;               // resolves the current holder
+```
+
+- **Links** are two-way. When a linked process exits abnormally, a
+  non-trapping actor stops with `ExitReason::Linked { pid, reason }`; a
+  `Normal` exit is ignored. With `ctx.trap_exits(true)` the exit arrives in
+  `Actor::exit_signal` instead. `unlink` works from either side. Linking to
+  a pid that is already gone signals `ExitReason::NoProc`.
+- **Monitors** are one-way and stack: `Actor::down` receives a `Down` with
+  the monitor, the pid and its exit reason (`NoProc` if it was already
+  gone). A monitor never kills the watcher.
+- **Names** are typed: an `Addr<M>` only binds an `ActorRef<M>`, and looking
+  a name up as another type is `RegisterError::WrongType`. A name frees
+  itself when its holder exits, and an `Addr` survives that — it resolves to
+  whoever registers next. Sending to an unbound `Addr` fails like sending to
+  a dead actor.
+
+## Supervision trees
+
+A supervisor is an actor too: it learns of each child's exit as a message,
+stops dependents one at a time and waits for each exit before going on, and
+backs off with a timer — it never blocks a scheduler thread.
+
+```rust
+let api = ChildSpec::new("flaky-api", || ApiClient::new())
+    .restart(Restart::Transient)
+    .backoff(Duration::from_millis(250));
+let api_addr = api.addr();                  // Addr<ApiMsg>, stable across restarts
+
 let sup = Supervisor::new("pipeline")
     .strategy(Strategy::OneForOne)          // default
     .intensity(3, Duration::from_secs(5))   // OTP defaults
     .child(ChildSpec::new("worker-1", || Worker::new()))
-    .child(
-        ChildSpec::new("flaky-api", || ApiClient::new())
-            .restart(Restart::Transient)
-            .backoff(Duration::from_millis(250)),
-    )
+    .child(api)
     .start(&rt)
     .expect("every child started");
+
+api_addr.tell(ApiMsg::Fetch)?;              // whichever generation is running
 ```
 
 - **Restart policies** (`Restart`): `Permanent` (always), `Transient` (only
@@ -176,40 +213,73 @@ let sup = Supervisor::new("pipeline")
   reverse order and restarted in start order.
 - **Clean state on restart.** The child factory re-runs on every restart, so
   a crashed child comes back as a fresh value — and as a new process with a
-  new pid.
+  new pid. Hold the spec's `Addr`, not an `ActorRef`.
 - **Intensity cap.** More than `max` restart events inside `window` → the
-  supervisor stops all children and enters `SupervisorState::Failed`.
-- **Backoff** per child: a fixed delay before a restart.
-- `SupervisorHandle::child_ref::<M>(name)` — the `whereis` analog. Re-fetch
-  after a crash: an old ref points at the dead process.
+  supervisor stops all children and exits with `ExitReason::Error`;
+  `status()` shows `SupervisorState::Failed`.
+- **Backoff** per child: a timer before the restart; other messages keep
+  being handled meanwhile.
 - **Panicking factories are crashes.** A factory that panics on a restart
   counts toward intensity like any other crash. One that panics on the first
   start makes `start` return `Err(StartError)` (children already started are
-  stopped again) — the OTP `init` failure.
+  stopped again) — the OTP `init` failure. `start` waits for the first
+  generation, so it is refused inside a handler.
 - `status()` reports each child's current pid, restart count and how its
-  last generation ended.
+  last generation ended; `stop()` stops children in reverse order and waits.
 
 What the supervisor does with each child exit:
 
 ```mermaid
 flowchart TD
-    X["child exits: returned Stop, stopped, or panicked"] --> E["exit hook sends pid + reason to the supervisor"]
-    E --> S{"pid of the current generation?"}
+    X["child exits: returned Stop, stopped, or panicked"] --> E["exit hook sends the supervisor a ChildExit message"]
+    E --> S{"pid of a current child?"}
     S -->|no| IG["ignored"]
     S -->|yes| P{"restart policy"}
     P -->|"Temporary, or Transient after a clean exit"| DOWN["child stays down"]
     P -->|"Permanent, or Transient after an abnormal exit"| I{"more than max restarts in window?"}
-    I -->|yes| FAIL["stop every child in reverse order, supervisor Failed"]
-    I -->|no| BO["wait the child's backoff"]
-    BO --> ST{"strategy"}
+    I -->|yes| FAIL["stop every child last-first, waiting for each; exit Error"]
+    I -->|no| ST{"strategy"}
     ST -->|OneForOne| R1["the exited child"]
     ST -->|RestForOne| R2["it and every later sibling"]
     ST -->|OneForAll| R3["every child"]
-    R1 & R2 & R3 --> RS["stop the set in reverse order, restart in start order from the factory"]
+    R1 & R2 & R3 --> STOP["stop the healthy ones in the set last-first, wait for their exits"]
+    STOP --> BO["backoff timer, if any"]
+    BO --> RS["restart the set in start order from the factory"]
 ```
 
-Stopping is cooperative: `sup.stop()` stops children in reverse order and
-waits for each exit.
+### Nested, dynamic and partitioned
+
+```rust
+// A subtree, rebuilt on every restart. Bind its children to Addrs made
+// outside the factory so they stay stable.
+let db: Addr<DbMsg> = Addr::new("db");
+let tree = Supervisor::new("app")
+    .child(ChildSpec::supervisor("storage", move || {
+        Supervisor::new("storage")
+            .child(ChildSpec::new("db", || Db::connect()).bind(&db))
+    }))
+    .start(&rt)?;
+
+// One actor per room, added at runtime.
+let rooms = DynamicSupervisor::new("rooms").max_children(10_000).start(&rt)?;
+let room: Addr<RoomMsg> = rooms
+    .start_child(ChildSpec::new("room:42", || Room::new(42)))
+    .expect("dynamic supervisor");
+
+// Shard one hot actor by key.
+let sessions = PartitionSupervisor::new("sessions", 16, |i| Sessions::new(i)).start(&rt)?;
+sessions.tell(&user_id, SessionMsg::Touch)?;
+```
+
+- **Nesting**: when an inner supervisor gives up it exits abnormally and the
+  outer one applies its own policy, so failure escalates up the tree. An
+  inner supervisor starts its children after the outer `start` returns.
+- **`DynamicSupervisor`**: one-for-one; `start_child` returns the child's
+  `Addr` at once. A child that is not restarted (Temporary, or Transient
+  after a clean exit) leaves the set; `max_children` caps it.
+- **`PartitionSupervisor`**: `n` copies of one child under one supervisor;
+  `Partitions::addr(&key)` picks the copy with SipHash, so attacker-chosen
+  keys cannot pile onto one partition.
 
 ## Observability (`/__actors`)
 

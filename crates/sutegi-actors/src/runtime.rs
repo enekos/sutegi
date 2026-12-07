@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 
 use sutegi_json::Json;
 
-use crate::process::{self, ActorRef};
+use crate::mailbox::Signal;
+use crate::process::{self, ActorRef, ExitHook};
 use crate::timers::Timers;
 use crate::{Actor, ActorState, ActorStatus, Opts, Pid};
 
@@ -68,6 +69,9 @@ pub(crate) trait Runnable: Send + Sync {
     fn status(&self) -> ActorStatus;
     /// Ask the actor to stop with [`crate::ExitReason::Shutdown`].
     fn shutdown(&self);
+    fn signal(&self, signal: Signal);
+    /// Run `hook` once on exit (at once if already exited).
+    fn on_exit(&self, hook: ExitHook);
 }
 
 pub(crate) type Task = Arc<dyn Runnable>;
@@ -392,6 +396,10 @@ impl Table {
         self.len.load(Ordering::Acquire)
     }
 
+    fn get(&self, pid: Pid) -> Option<Task> {
+        self.shard(pid).get(&pid.as_u64()).cloned()
+    }
+
     fn all(&self) -> Vec<Task> {
         let mut out = Vec::with_capacity(self.len());
         for shard in &self.shards {
@@ -448,6 +456,7 @@ pub(crate) struct Inner {
     /// next task.
     rng: Option<Mutex<u64>>,
     timers: Arc<Timers>,
+    names: crate::names::Names,
 }
 
 impl Inner {
@@ -477,6 +486,7 @@ impl Inner {
             next_pid: AtomicU64::new(1),
             rng: seed.map(|s| Mutex::new(s | 1)),
             timers: Timers::new(seed.is_some()),
+            names: crate::names::Names::default(),
         }
     }
 
@@ -502,6 +512,19 @@ impl Inner {
 
     pub(crate) fn register(&self, task: Task) {
         self.table.insert(task);
+    }
+
+    /// The live process with this pid, if any.
+    pub(crate) fn lookup(&self, pid: Pid) -> Option<Task> {
+        self.table.get(pid)
+    }
+
+    pub(crate) fn names(&self) -> &crate::names::Names {
+        &self.names
+    }
+
+    pub(crate) fn next_ref(&self) -> u64 {
+        self.next_pid.fetch_add(1, Ordering::Relaxed)
     }
 
     pub(crate) fn unregister(&self, pid: Pid) {
