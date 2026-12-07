@@ -357,6 +357,8 @@ fn main() {
         });
     }
 
+    actor_benches(&mut suite);
+
     suite.emit_stdout();
 }
 
@@ -556,4 +558,75 @@ fn http_post(path: &str, body: &str) -> usize {
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).expect("read");
     buf.len()
+}
+
+// --- Actors: one hop, a burst, a round trip, a spawn. Per-iteration work is
+// fixed so the same names compare across runtime rewrites. ---
+
+enum ActorBenchMsg {
+    Add,
+    Get(sutegi::actors::ReplyTo<u64>),
+    Hit(u32, std::sync::mpsc::Sender<()>),
+    Peer(sutegi::actors::ActorRef<ActorBenchMsg>),
+}
+
+struct ActorBench {
+    n: u64,
+    peer: Option<sutegi::actors::ActorRef<ActorBenchMsg>>,
+}
+
+impl sutegi::actors::Actor for ActorBench {
+    type Msg = ActorBenchMsg;
+    fn handle(&mut self, msg: ActorBenchMsg) {
+        match msg {
+            ActorBenchMsg::Add => self.n += 1,
+            ActorBenchMsg::Get(reply) => reply.reply(self.n),
+            ActorBenchMsg::Peer(peer) => self.peer = Some(peer),
+            ActorBenchMsg::Hit(0, done) => done.send(()).unwrap(),
+            ActorBenchMsg::Hit(left, done) => {
+                let peer = self.peer.as_ref().unwrap();
+                peer.tell(ActorBenchMsg::Hit(left - 1, done)).unwrap();
+            }
+        }
+    }
+}
+
+fn actor_bench() -> ActorBench {
+    ActorBench { n: 0, peer: None }
+}
+
+fn actor_benches(suite: &mut Suite) {
+    use sutegi::actors::{Opts, spawn, spawn_opts};
+    let wait = Duration::from_secs(10);
+
+    let counter = spawn(actor_bench());
+    bench(suite, "actors_ask", || {
+        keep(counter.ask(ActorBenchMsg::Get, wait).unwrap());
+    });
+
+    let burst = spawn_opts(actor_bench(), Opts::new().mailbox(2048));
+    bench(suite, "actors_tell_1k", || {
+        for _ in 0..1000 {
+            burst.tell(ActorBenchMsg::Add).unwrap();
+        }
+        keep(burst.ask(ActorBenchMsg::Get, wait).unwrap());
+    });
+
+    let a = spawn(actor_bench());
+    let b = spawn(actor_bench());
+    a.tell(ActorBenchMsg::Peer(b.clone())).unwrap();
+    b.tell(ActorBenchMsg::Peer(a.clone())).unwrap();
+    bench(suite, "actors_pingpong_100", || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.tell(ActorBenchMsg::Hit(100, tx)).unwrap();
+        rx.recv_timeout(wait).unwrap();
+    });
+    a.stop();
+    b.stop();
+
+    bench(suite, "actors_spawn_ask", || {
+        let fresh = spawn_opts(actor_bench(), Opts::new().mailbox(4));
+        keep(fresh.ask(ActorBenchMsg::Get, wait).unwrap());
+        fresh.stop();
+    });
 }

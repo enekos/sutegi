@@ -39,6 +39,7 @@ members = [
     "examples/chat",
     "examples/call",
     "examples/ws-load",
+    "examples/actors-load",
     "examples/http-load",
     "examples/pgext-demo",
     "examples/pgext-inventory",
