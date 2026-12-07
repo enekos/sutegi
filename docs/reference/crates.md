@@ -48,7 +48,7 @@ flowchart TD
 | `sutegi-ws` | `ws` | RFC 6455 codec + the sharded kqueue/epoll reactor. |
 | `sutegi-pubsub` | `pubsub` | The `Broker` seam: in-process, or `PgPubSub` over LISTEN/NOTIFY. |
 | `sutegi-channels` | `channels` | Phoenix-style channels, presence, the `/__channels` manifest, the JS client. |
-| `sutegi-actors` | `actors` | Actor processes, OTP-style supervision trees, `/__actors`. |
+| `sutegi-actors` | `actors` | Lightweight actors on an M:N scheduler, OTP-style supervision trees, `/__actors`. |
 | `sutegi-session` | `session` | Signed-cookie sessions + CSRF tokens. |
 | `sutegi-auth` | `auth` | Users, passwords, guards, API tokens, remember-me, throttling, verification/reset. |
 | `sutegi-mail` | `mail` | `Email` builder, RFC 2822/MIME rendering, themed messages, the `Transport` seam. |

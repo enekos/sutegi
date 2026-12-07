@@ -1,6 +1,6 @@
 # Actors & supervision
 
-The `actors` feature is the OTP half of the stack: isolated processes with typed mailboxes, and supervision trees that restart them when they crash. An `Actor` owns its state outright on its own thread — no locks, no `Sync` bound on the state — and other threads communicate by message through an `ActorRef`.
+The `actors` feature is the BEAM half of the stack: lightweight processes with typed mailboxes on an M:N scheduler, and supervision trees that restart them when they crash. An `Actor` owns its state outright — no locks, no `Sync` bound on the state — and handles one message at a time on whichever scheduler thread picks it up. Other code talks to it by message through an `ActorRef`.
 
 ```rust
 use sutegi::prelude::*;
@@ -10,20 +10,22 @@ enum Msg { Bump, Get(ReplyTo<u64>) }
 
 impl Actor for Counter {
     type Msg = Msg;
-    fn handle(&mut self, msg: Msg) {
+    fn handle(&mut self, msg: Msg, _ctx: &mut ActorCtx<Self>) -> Flow {
         match msg {
             Msg::Bump => self.n += 1,
             Msg::Get(reply) => reply.reply(self.n),
         }
+        Flow::Continue                                       // or Flow::stop()
     }
 }
 
-let counter = spawn(Counter { n: 0 });
-counter.tell(Msg::Bump)?;                                  // cast; TellError::Full = backpressure
-let n = counter.ask(Msg::Get, Duration::from_secs(1))?;    // call
+let rt = ActorRuntime::new();                              // a scheduler thread per core
+let counter = rt.spawn(Counter { n: 0 });
+counter.tell(Msg::Bump)?;                                  // cast; Full(msg) = backpressure
+let n = counter.ask(Msg::Get, Duration::from_secs(1))?;    // call; NoReply if the token is dropped
 
 // OTP-style supervision: the factory re-runs on restart, so a crashed child
-// comes back as a FRESH value — never with the state it died holding.
+// comes back as a FRESH value, with a new pid.
 let sup = Supervisor::new("pipeline")
     .strategy(Strategy::OneForOne)          // RestForOne | OneForAll
     .intensity(3, Duration::from_secs(5))   // exceeded -> stop all, Failed
@@ -31,21 +33,21 @@ let sup = Supervisor::new("pipeline")
     .child(ChildSpec::new("flaky-api", || ApiClient::new())
         .restart(Restart::Transient)        // Permanent | Transient | Temporary
         .backoff(Duration::from_millis(250)))
-    .start()?;                              // Err if a factory panics on first start
+    .start(&rt)?;                           // Err if a factory panics on first start
 
-App::new("myapp").actors(sup.registry()).serve()?;   // GET /__actors
+App::new("myapp").actors(rt.clone()).serve()?;   // GET /__actors
 ```
 
 ```mermaid
 flowchart TD
-    X["child thread exits: panic caught, or stopped"] --> E["Exit with id, generation, reason sent to the supervisor"]
-    E --> S{"stale generation?"}
-    S -->|yes| IG["ignored"]
-    S -->|no| P{"restart policy"}
-    P -->|"Temporary, or Transient after a clean stop"| DOWN["child stays down"]
-    P -->|"Permanent, or Transient after a crash"| I{"more than max restarts in window?"}
+    X["child exits: returned Stop, stopped, or panicked"] --> E["exit hook sends pid + reason to the supervisor"]
+    E --> S{"pid of the current generation?"}
+    S -->|no| IG["ignored"]
+    S -->|yes| P{"restart policy"}
+    P -->|"Temporary, or Transient after a clean exit"| DOWN["child stays down"]
+    P -->|"Permanent, or Transient after an abnormal exit"| I{"more than max restarts in window?"}
     I -->|yes| FAIL["stop every child in reverse order, supervisor Failed"]
-    I -->|no| BO["sleep the child's backoff"]
+    I -->|no| BO["wait the child's backoff"]
     BO --> ST{"strategy"}
     ST -->|OneForOne| R1["the exited child"]
     ST -->|RestForOne| R2["it and every later sibling"]
@@ -55,16 +57,17 @@ flowchart TD
 
 *What the supervisor does with each child exit: restart policy, then the intensity cap, then the strategy picks which children restart.*
 
-- **Bounded mailbox** (default 1024): a full mailbox fails `tell` fast with `TellError::Full`, so backpressure is explicit rather than a hidden unbounded queue.
-- **Let it crash.** A panic in `handle` kills only that actor and is reported as `ExitReason::Crashed`. Lifecycle hooks `started()` / `stopped(&reason)` run on every (re)start and exit. `stop()` is queued behind pending messages, so the mailbox drains first.
-- **Restart intensity** (default 3 per 5 s) fails the supervisor and stops all children when exceeded, so a crash-looping child cannot burn a thread forever. `RestForOne`/`OneForAll` stop dependents in reverse order and restart them in start order.
-- `SupervisorHandle::child_ref(name)` is the `whereis` analog — re-fetch after a crash, because an old ref points at the dead generation’s queue. `start()` returns only once every child’s first generation is up.
-- `App::actors(registry)` mounts `GET /__actors`: state, mailbox depth, restart counts and last crash message per actor — the Observer-lite half of the agent contract, `ops_guard`-gated like the rest.
+- **Lightweight.** An actor is a few hundred bytes, not a thread — a million fit in well under a gigabyte. A worker runs an actor for one turn of up to 64 messages, then moves on, so a hot actor cannot starve its neighbours.
+- **Bounded mailbox** (default 1024): a full mailbox fails `tell` fast with `TellError::Full(msg)` and hands the message back, so backpressure is explicit rather than a hidden unbounded queue.
+- **Let it crash.** A panic in a callback kills only that actor and is reported as `ExitReason::Crashed`. Exit reasons follow Erlang (`Normal`, `Shutdown`, `Killed`, `Crashed`, `Error`). Lifecycle hooks `started(ctx)` / `stopped(&reason, ctx)` run on every (re)start and exit.
+- **Handles don't keep actors alive**: an actor runs until it stops, crashes or is stopped, and `/__actors` lists every live one.
+- **Deterministic tests**: `ActorRuntime::deterministic(seed)` runs only when driven, in a seeded order, so a failing interleaving replays.
+- `App::actors(runtime)` mounts `GET /__actors`: scheduler counters plus state, mailbox depth and message count per actor — the Observer-lite half of the agent contract, `ops_guard`-gated like the rest.
 
 > [!WARNING]
-> **One OS thread per actor**
+> **Handlers must not block**
 >
-> This is supervision and fault isolation, not BEAM-scale lightweight processes: thousands of actors, not millions. There are no links or monitors beyond the supervisor relationship, no distribution (Postgres is the bus), and no hot code reload. Supervision rests on `catch_unwind`, so it needs `panic = "unwind"` (the Rust default): an app that sets `panic = "abort"` turns every actor crash into a process exit.
+> A handler that sleeps or waits on I/O holds a scheduler thread. Handlers cannot be preempted — fairness is per message. There is no distribution (Postgres is the bus) and no hot code reload. Supervision rests on `catch_unwind`, so it needs `panic = "unwind"` (the Rust default): an app that sets `panic = "abort"` turns every actor crash into a process exit.
 
 > [!TIP]
-> **Deep dive:** [the long-form guide](../ACTORS.md), with every option and edge case.
+> **Deep dive:** [the long-form guide](../ACTORS.md), with every option, the scheduler design and benchmark numbers.

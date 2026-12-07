@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING** — `sutegi-actors` is rebuilt on an M:N scheduler. Actors are a few hundred bytes instead of a thread each, so a process holds a million of them; a message between actors costs ~65 ns instead of ~2 µs. Workers run each actor for a turn of up to 64 messages, hand a message's receiver to the sending worker's next slot, and steal work when idle. Spawn on a `Runtime` (`rt.spawn(..)`), not with a free `spawn`. `handle` takes a `Ctx` (`myself`, `pid`, `spawn`) and returns a `Flow`; `started` and `stopped` take the `Ctx` too. `tell` hands the message back in `TellError::Full(msg)` / `Dead(msg)`. An unanswered `ReplyTo` fails the asker at once with `AskError::NoReply`. `ExitReason` gains Erlang's `Normal`, `Shutdown`, `Killed` and `Error`; `ActorRef::kill` is new. Dropping every `ActorRef` no longer stops an actor. `Registry` is gone: `Runtime::snapshot` lists every live actor and `App::actors` takes the runtime. `Supervisor::start` takes the runtime; children are new processes on each restart, and `SupervisorStatus` reports per-child pid, restarts and last exit. `Runtime::deterministic(seed)` runs actors only when a test drives it, in a seeded order. [Actors guide](docs/ACTORS.md)
+- `examples/actors-load` measures spawn rate, idle memory, ping-pong, ring, fan-in, `ask` and skynet.
+
 ## [0.17.0] - 2026-12-06
 
 A hardening release from a full audit of 0.16.0, plus OpenTelemetry tracing and template layouts. Several fixes change public APIs (marked **BREAKING** under Changed).

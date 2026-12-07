@@ -47,5 +47,8 @@ App::new("api")
 | `ws.max_connections` / `per_ip` | 1,048,576 / 1024 | Process-wide cap / single-source exhaustion. |
 | `queue.visibility_timeout` | — | How long a claimed job may run before it becomes visible again. |
 | `actor mailbox` | 1024 | Queued messages before `tell` fails with `Full`. |
+| `ActorConfig::workers` | one per core | Actor scheduler threads. |
+| `ActorConfig::budget` | 64 | Messages an actor handles per turn before yielding its worker. |
+| `ActorConfig::spin` | 50 µs | How long an idle worker looks for work before parking. |
 
 Pool sizes are constructor arguments rather than builder methods: `Db::open_pool(path, n)` and `Pg::from_env(n)`. Size the Postgres pool with the advisory-lock note in mind — a held lock uses its own dedicated connection, outside the pool.

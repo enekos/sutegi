@@ -15,7 +15,7 @@ sutegi’s pillars are Cargo features on the facade crate. Only `json`, `http`, 
 | `ws` |  | `App::ws` on the kqueue/epoll reactor. |
 | `pubsub` / `pubsub-postgres` |  | The in-process broker / cross-pod `PgPubSub`. |
 | `channels` / `presence` |  | Phoenix-style channels + `/__channels` / who’s-online tracking. |
-| `actors` |  | Actors, supervision trees, `/__actors`. |
+| `actors` |  | Lightweight actors on an M:N scheduler, supervision trees, `/__actors`. |
 | `session` / `auth` / `auth-mail` |  | Cookies + CSRF / the user system / verification & reset flows. |
 | `mail` / `template` |  | The mailer (pulls `template`) / the Blade-lite engine. |
 | `storage` / `storage-db` |  | Local fs + S3/R2 objects / blobs over the `Backend` seam. |
