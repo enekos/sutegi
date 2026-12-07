@@ -206,6 +206,8 @@ fn snapshot_lists_live_actors() {
     let a = rt.spawn_opts(counter(), Opts::new().name("counter-a").mailbox(64));
     let _b = rt.spawn_opts(counter(), Opts::new().name("counter-b"));
     a.ask(Msg::Get, WAIT).unwrap();
+    // The count is bumped after the turn, which may outlast the reply.
+    wait_until(|| a.status().messages == 1);
     let snap = rt.snapshot();
     let a_status = snap
         .iter()
