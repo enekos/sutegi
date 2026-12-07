@@ -494,7 +494,8 @@ pub mod prelude {
         Config as ActorConfig, Ctx as ActorCtx, Down, DynamicSupervisor, ExitReason, Flow,
         MonitorRef, Opts as ActorOpts, PartitionSupervisor, Partitions, Pid, RegisterError,
         ReplyTo, Restart, Runtime as ActorRuntime, StartError, Strategy, Supervisor,
-        SupervisorHandle, SupervisorState, SupervisorStatus, TellError, TimerRef,
+        SupervisorHandle, SupervisorState, SupervisorStatus, Table, TableReader, TellError,
+        TimerRef,
     };
 
     #[cfg(feature = "presence")]

@@ -45,12 +45,14 @@
 //! with a seeded choice of which runnable actor goes next.
 
 mod blocking;
+mod groups;
 mod mailbox;
 mod names;
 mod process;
 mod reply;
 mod runtime;
 mod supervisor;
+mod table;
 mod timers;
 
 pub use names::{Addr, RegisterError};
@@ -62,6 +64,7 @@ pub use supervisor::{
     StartError, Strategy, Supervisor, SupervisorActor, SupervisorHandle, SupervisorMsg,
     SupervisorState, SupervisorStatus,
 };
+pub use table::{Table, TableReader};
 pub use timers::TimerRef;
 
 use std::fmt;

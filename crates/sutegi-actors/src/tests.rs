@@ -900,3 +900,105 @@ fn parked_workers_wake_for_work_without_waiting_out_the_park_timeout() {
         "p90 ask after idle: {p90:?}"
     );
 }
+
+/// Owns a table and hands out readers.
+struct Cache {
+    table: Option<Table<String, u64>>,
+}
+
+enum CacheMsg {
+    Open(ReplyTo<TableReader<String, u64>>),
+    Put(String, u64),
+}
+
+impl Actor for Cache {
+    type Msg = CacheMsg;
+    fn started(&mut self, ctx: &mut Ctx<Self>) {
+        self.table = Some(ctx.table());
+    }
+    fn handle(&mut self, msg: CacheMsg, _ctx: &mut Ctx<Self>) -> Flow {
+        let table = self.table.as_ref().unwrap();
+        match msg {
+            CacheMsg::Open(reply) => reply.reply(table.reader()),
+            CacheMsg::Put(k, v) => {
+                table.insert(k, v);
+            }
+        }
+        Flow::Continue
+    }
+}
+
+#[test]
+fn an_owned_table_is_read_directly_and_dies_with_its_owner() {
+    let rt = Runtime::deterministic(12);
+    let cache = rt.spawn(Cache { table: None });
+    let reader = cache.ask(CacheMsg::Open, WAIT).unwrap();
+    cache.tell(CacheMsg::Put("a".into(), 1)).unwrap();
+    rt.run_until_idle();
+    assert_eq!(reader.get(&"a".to_string()), Some(1));
+    assert_eq!(reader.with(&"a".to_string(), |v| v.copied()), Some(1));
+    assert!(reader.is_open());
+    cache.kill();
+    rt.run_until_idle();
+    assert!(!reader.is_open());
+    assert!(
+        reader.is_empty(),
+        "ETS ownership: the table goes with its owner"
+    );
+}
+
+#[test]
+fn an_unowned_table_takes_concurrent_writers() {
+    let table: Table<u32, u32> = Table::new();
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            let table = table.clone();
+            s.spawn(move || {
+                for i in 0..1000 {
+                    table.insert(t * 1000 + i, i);
+                }
+            });
+        }
+    });
+    assert_eq!(table.len(), 4000);
+    table.update(5, |v| *v.unwrap() += 10);
+    assert_eq!(table.get(&5), Some(15));
+}
+
+#[test]
+fn groups_broadcast_and_drop_members_that_exit() {
+    let rt = Runtime::deterministic(13);
+    let (sink, got) = mpsc::channel();
+    let relay = || Relay {
+        next: None,
+        sink: sink.clone(),
+    };
+    let a = rt.spawn(relay());
+    let b = rt.spawn(relay());
+    rt.join("room", &a).unwrap();
+    rt.join("room", &b).unwrap();
+    rt.join("room", &b).unwrap();
+    assert_eq!(
+        rt.join("room", &rt.spawn(Noop)),
+        Err(RegisterError::WrongType)
+    );
+    assert_eq!(rt.members::<u64>("room").len(), 2);
+
+    assert_eq!(rt.broadcast("room", &7u64), 2);
+    rt.run_until_idle();
+    assert_eq!(got.try_iter().collect::<Vec<_>>(), vec![7, 7]);
+
+    a.kill();
+    rt.leave("room", &b);
+    rt.run_until_idle();
+    assert!(rt.members::<u64>("room").is_empty());
+}
+
+struct Noop;
+
+impl Actor for Noop {
+    type Msg = u8;
+    fn handle(&mut self, _msg: u8, _ctx: &mut Ctx<Self>) -> Flow {
+        Flow::Continue
+    }
+}

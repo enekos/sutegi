@@ -517,6 +517,7 @@ pub(crate) struct Inner {
     rng: Option<Mutex<u64>>,
     timers: Arc<Timers>,
     names: crate::names::Names,
+    groups: crate::groups::Groups,
     blocking: Arc<BlockingPool>,
     /// Per worker: a turn counter (odd while a turn runs) and which actor
     /// the turn belongs to, sampled by the watchdog.
@@ -562,6 +563,7 @@ impl Inner {
             rng: seed.map(|s| Mutex::new(s | 1)),
             timers: Timers::new(seed.is_some()),
             names: crate::names::Names::default(),
+            groups: crate::groups::Groups::default(),
             blocking: BlockingPool::new(config.blocking_threads, config.name.clone(), move || {
                 CURRENT.set((id, BLOCKING));
             }),
@@ -604,6 +606,10 @@ impl Inner {
 
     pub(crate) fn names(&self) -> &crate::names::Names {
         &self.names
+    }
+
+    pub(crate) fn groups(&self) -> &crate::groups::Groups {
+        &self.groups
     }
 
     pub(crate) fn next_ref(&self) -> u64 {
