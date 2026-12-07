@@ -298,11 +298,6 @@ impl Conn {
         self.budget.closed.load(Ordering::Acquire) || self.shard.lifecycle.phase() == Phase::Stopped
     }
 
-    /// The lifecycle of the runtime that owns this connection.
-    pub(crate) fn lifecycle(&self) -> &Lifecycle {
-        &self.shard.lifecycle
-    }
-
     pub fn buffered_bytes(&self) -> usize {
         self.budget.bytes.load(Ordering::Acquire)
     }

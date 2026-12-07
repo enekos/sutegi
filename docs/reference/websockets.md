@@ -66,3 +66,7 @@ Measured on a dev laptop: 80,000 live sockets at 0.0% idle CPU, a broadcast enqu
 
 > [!TIP]
 > **Deep dive:** [the long-form guide](../REALTIME.md), with every option and edge case.
+
+## Callback dispatch on actors
+
+`Ws::dispatch(DispatchConfig { .. })` (and `Channels::dispatch`) moves callbacks off the reactor shards onto the actor runtime: each connection is a blocking actor whose mailbox is its event queue, so events keep their order, a slow callback holds one blocking-pool thread rather than a shard, and a close always gets through a full queue. `workers` caps concurrent callbacks; `max_pending_per_connection`, `max_connections` and `max_pending_bytes` close an overloaded connection with `1013`. Set `runtime: Some(rt)` to run connections on your app's actor runtime, where they show in `/__actors` as `ws-conn`.

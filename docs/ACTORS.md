@@ -352,6 +352,15 @@ of `tell`s from a plain thread pays for a locked mailbox and for the actor
 moving between workers as it drains and idles. Messages between actors are
 where the runtime pays off.
 
+## WebSocket callbacks
+
+`Ws::dispatch` / `Channels::dispatch` run each connection as a blocking
+actor (named `ws-conn`): its mailbox is the connection's event queue, a slow
+callback holds a blocking-pool thread instead of a reactor shard, and the
+close callback always runs, after the events queued before it. Pass
+`DispatchConfig { runtime: Some(rt.clone()), .. }` to put connections on
+your app's runtime and see them in `/__actors`.
+
 ## Design notes: measured and rejected
 
 Each scheduler change was A/B-measured with `examples/actors-load`; these
