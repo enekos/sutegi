@@ -10,6 +10,7 @@
 //! actors-load fanin [producers=8] [per=100000]
 //! actors-load ask [n=100000]          # sequential ask round trips
 //! actors-load burst [n=1000] [rounds=2000]  # tells from a plain thread
+//! actors-load push [n=100000]         # raw push cost into a held actor
 //! actors-load skynet [depth=3]        # 10-ary spawn tree summing leaf ids
 //! ```
 //!
@@ -50,6 +51,7 @@ fn main() {
         "fanin" => fanin(&rt, num(2, 8), num(3, 100_000)),
         "ask" => ask(&rt, num(2, 100_000)),
         "burst" => burst(&rt, num(2, 1000), num(3, 2000)),
+        "push" => push_only(&rt, num(2, 100_000)),
         "skynet" => skynet(&rt, num(2, 3) as u32),
         "all" => {
             spawn_idle(&rt, 2000);
@@ -288,6 +290,35 @@ fn burst(rt: &Runtime, n: usize, rounds: usize) {
         "burst n={n} rounds={rounds} secs={:.3} ns_per_tell={:.1}",
         elapsed.as_secs_f64(),
         elapsed.as_nanos() as f64 / (n * rounds) as f64,
+    );
+}
+
+struct Gate(mpsc::Receiver<()>, u64);
+
+impl Actor for Gate {
+    type Msg = ();
+    fn started(&mut self, _ctx: &mut Ctx<Self>) {
+        let _open = self.0.recv();
+    }
+    fn handle(&mut self, _msg: (), _ctx: &mut Ctx<Self>) -> Flow {
+        self.1 += 1;
+        Flow::Continue
+    }
+}
+
+fn push_only(rt: &Runtime, n: usize) {
+    let (open, gate) = mpsc::channel();
+    let held = rt.spawn_opts(Gate(gate, 0), Opts::new().mailbox(n + 1));
+    thread::sleep(Duration::from_millis(20));
+    let started = Instant::now();
+    for _ in 0..n {
+        held.tell(()).unwrap();
+    }
+    let elapsed = started.elapsed();
+    open.send(()).unwrap();
+    println!(
+        "push n={n} ns_per_tell={:.1}",
+        elapsed.as_nanos() as f64 / n as f64
     );
 }
 

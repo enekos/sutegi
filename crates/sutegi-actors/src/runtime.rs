@@ -679,6 +679,12 @@ impl Inner {
             self.searching.fetch_sub(1, Ordering::SeqCst);
             return None;
         }
+        self.search_counted(w, tick, streak)
+    }
+
+    /// Spin looking for work as one of the `searching` workers (already
+    /// counted — by `search`, or by the notifier that woke this worker).
+    fn search_counted(&self, w: usize, tick: u32, streak: &mut u32) -> Option<Task> {
         let deadline = Instant::now() + self.spin;
         let found = loop {
             std::thread::yield_now();
@@ -713,6 +719,12 @@ impl Inner {
                 let mut sleepers = self.sleepers();
                 let woken = sleepers.pop();
                 self.idle.store(sleepers.len(), Ordering::SeqCst);
+                // Count the woken worker as searching from now on (Tokio's
+                // trick): notifiers that follow see a searcher and leave the
+                // work to it instead of waking a second worker for one task.
+                if woken.is_some() {
+                    self.searching.fetch_add(1, Ordering::SeqCst);
+                }
                 woken
             };
             if let Some(thread) = woken {
@@ -725,6 +737,7 @@ impl Inner {
         let woken = {
             let mut sleepers = self.sleepers();
             self.idle.store(0, Ordering::SeqCst);
+            self.searching.fetch_add(sleepers.len(), Ordering::SeqCst);
             std::mem::take(&mut *sleepers)
         };
         for thread in woken {
@@ -732,7 +745,9 @@ impl Inner {
         }
     }
 
-    fn park(&self) {
+    /// Park until woken or the timeout. True when a notifier woke this
+    /// worker — it then counts as searching and must search.
+    fn park(&self) -> bool {
         let me = std::thread::current();
         let id = me.id();
         {
@@ -747,9 +762,13 @@ impl Inner {
         }
         // Still listed if nobody popped us (timeout, or work seen above).
         let mut sleepers = self.sleepers();
-        if let Some(i) = sleepers.iter().position(|t| t.id() == id) {
-            sleepers.swap_remove(i);
-            self.idle.store(sleepers.len(), Ordering::SeqCst);
+        match sleepers.iter().position(|t| t.id() == id) {
+            Some(i) => {
+                sleepers.swap_remove(i);
+                self.idle.store(sleepers.len(), Ordering::SeqCst);
+                false
+            }
+            None => true,
         }
     }
 
@@ -993,7 +1012,13 @@ fn worker_loop(inner: &Arc<Inner>, w: usize) {
         };
         match task {
             Some(task) => inner.run_timed(w, task),
-            None => inner.park(),
+            None => {
+                if inner.park()
+                    && let Some(task) = inner.search_counted(w, tick, &mut streak)
+                {
+                    inner.run_timed(w, task);
+                }
+            }
         }
     }
     CURRENT.set((0, NOT_A_WORKER));
