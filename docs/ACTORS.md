@@ -352,6 +352,29 @@ of `tell`s from a plain thread pays for a locked mailbox and for the actor
 moving between workers as it drains and idles. Messages between actors are
 where the runtime pays off.
 
+## Design notes: measured and rejected
+
+Each scheduler change was A/B-measured with `examples/actors-load`; these
+lost and stayed out:
+
+- **A lock-free (Vyukov MPSC) mailbox.** A push is wait-free, and bursts
+  from one plain thread got faster (~85 → ~55 ns per `tell`), but fan-in
+  from 8 producers fell from ~10.5 M to ~6 M msgs/s: the consumer pays a
+  pointer chase and a `free` per message, on nodes allocated on other cores,
+  where the locked queue hands over the whole batch in one buffer swap.
+- **std's mpsc channel as the mailbox.** Same trade (burst better, fan-in
+  ~3.6 M msgs/s) at twice the memory per actor.
+- **Spinning on the mailbox lock** before blocking: a 30 % better burst for
+  a 15–60 % worse fan-in, depending on the spin.
+- **Lingering** a turn for new mail before going idle: no gain, and it
+  burns the worker.
+
+What did stay: a raw push into the locked queue is ~11 ns; the cost of a
+burst from a plain thread is the actor draining faster than its producer,
+idling, and being rescheduled from outside. A woken worker counts as
+searching from the moment it is woken (Tokio's rule), so a stream of
+schedules wakes one worker, not one per message.
+
 ## Honest limits
 
 - Timers are a heap, not a wheel: `O(log n)` per timer; cancelled timers

@@ -43,6 +43,7 @@ query_builder_wide
 # drains faster than its producer goes idle and is re-scheduled onto whichever
 # worker is free, and its mailbox is a Mutex'd queue instead of a dedicated
 # thread's lock-free channel. Everything between actors got 15-25x faster
-# (actors_pingpong_100) and memory per actor fell ~25x; the lock-free mailbox
-# layer of the actor stack targets this one.
+# (actors_pingpong_100) and memory per actor fell ~25x. A lock-free mailbox,
+# std's channel and lock spinning each won this bench back but cost 15-65% of
+# multi-producer fan-in, so they stayed out (docs/ACTORS.md, design notes).
 actors_tell_1k

@@ -878,3 +878,25 @@ fn shutdown_with_a_blocking_actor_is_prompt() {
     assert_eq!(exits.recv_timeout(WAIT).unwrap(), ExitReason::Shutdown);
     assert!(started.elapsed() < Duration::from_secs(1));
 }
+
+#[test]
+fn parked_workers_wake_for_work_without_waiting_out_the_park_timeout() {
+    // A lost wake-up would still complete, rescued by the 50 ms park
+    // timeout — so assert on latency, not success.
+    let rt = Runtime::with_config(Config::new().workers(4).spin(Duration::ZERO));
+    let c = rt.spawn(counter());
+    let mut took: Vec<Duration> = (0..200)
+        .map(|_| {
+            std::thread::sleep(Duration::from_millis(1));
+            let started = Instant::now();
+            c.ask(Msg::Get, WAIT).unwrap();
+            started.elapsed()
+        })
+        .collect();
+    took.sort();
+    let p90 = took[took.len() * 9 / 10];
+    assert!(
+        p90 < Duration::from_millis(20),
+        "p90 ask after idle: {p90:?}"
+    );
+}
