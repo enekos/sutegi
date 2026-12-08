@@ -16,9 +16,9 @@
 //! which fails the runner's RUNNING -> IDLE CAS) or IDLE (and schedules it):
 //! no lost wake-ups.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -27,7 +27,8 @@ use crate::reply::{Deliver, ReplyTo, Slot};
 use crate::runtime::{Inner, Place, Runnable};
 use crate::timers::TimerRef;
 use crate::{
-    Actor, ActorState, ActorStatus, AskError, ExitReason, Flow, Opts, Pid, TellError, panic_message,
+    Actor, ActorState, ActorStatus, AskError, Down, ExitReason, Flow, MonitorRef, Opts, Pid,
+    TellError, panic_message,
 };
 
 const IDLE: u8 = 0;
@@ -90,6 +91,43 @@ impl<A: Actor> Live<A> {
                     self.signals.clear();
                     return;
                 }
+                Signal::Link { from, link } => {
+                    self.ctx.links.insert(from, link);
+                }
+                Signal::Exit { from, reason, link } => {
+                    self.ctx.links.remove(&from);
+                    if !link.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if self.ctx.trap_exits {
+                        let Live { actor, ctx, .. } = self;
+                        let flow =
+                            catch_unwind(AssertUnwindSafe(|| actor.exit_signal(from, reason, ctx)));
+                        turn.follow(flow);
+                    } else if reason != ExitReason::Normal {
+                        turn.exit = Some(ExitReason::Linked {
+                            pid: from,
+                            reason: Box::new(reason),
+                        });
+                    }
+                    if turn.exit.is_some() {
+                        self.signals.clear();
+                        return;
+                    }
+                }
+                Signal::Down(down) => {
+                    if !down.monitor.is_active() {
+                        continue;
+                    }
+                    down.monitor.demonitor();
+                    let Live { actor, ctx, .. } = self;
+                    let flow = catch_unwind(AssertUnwindSafe(|| actor.down(down, ctx)));
+                    turn.follow(flow);
+                    if turn.exit.is_some() {
+                        self.signals.clear();
+                        return;
+                    }
+                }
                 Signal::Idle(generation) => {
                     if self.armed != Some(generation) || generation != self.idle_gen {
                         continue;
@@ -149,6 +187,8 @@ pub(crate) fn spawn<A: Actor>(rt: &Arc<Inner>, actor: A, opts: Opts) -> ActorRef
                 pid,
                 rt: Arc::clone(rt),
                 idle_timeout: None,
+                trap_exits: false,
+                links: HashMap::new(),
             },
             batch: VecDeque::new(),
             signals: VecDeque::new(),
@@ -352,6 +392,14 @@ impl<A: Actor> Runnable for Process<A> {
     fn shutdown(&self) {
         Endpoint::signal(self, Signal::Stop(ExitReason::Shutdown));
     }
+
+    fn signal(&self, signal: Signal) {
+        Endpoint::signal(self, signal);
+    }
+
+    fn on_exit(&self, hook: ExitHook) {
+        Endpoint::on_exit(self, hook);
+    }
 }
 
 impl<A: Actor> Endpoint<A::Msg> for Process<A> {
@@ -408,6 +456,26 @@ impl<A: Actor> Endpoint<A::Msg> for Process<A> {
             None => exit.hooks.push(hook),
         }
     }
+}
+
+/// Wait for `slot` from a plain thread; on a deterministic runtime, drive it
+/// until the slot fills or nothing is runnable (then `Timeout`).
+pub(crate) fn await_slot<R>(
+    rt: &Arc<Inner>,
+    slot: &Slot<R>,
+    timeout: Duration,
+) -> Result<R, AskError> {
+    if rt.is_deterministic() {
+        loop {
+            if let Some(result) = slot.try_take() {
+                return result;
+            }
+            if !rt.step() {
+                return slot.try_take().unwrap_or(Err(AskError::Timeout));
+            }
+        }
+    }
+    slot.wait(timeout)
 }
 
 /// A handle to a live actor. Cheap to clone; every clone may `tell` / `ask`.
@@ -474,18 +542,12 @@ impl<M: Send + 'static> ActorRef<M> {
                 TellError::Full(_) => AskError::Full,
                 TellError::Dead(_) => AskError::Dead,
             })?;
-        let rt = self.proc.rt();
-        if rt.is_deterministic() {
-            loop {
-                if let Some(result) = slot.try_take() {
-                    return result;
-                }
-                if !rt.step() {
-                    return slot.try_take().unwrap_or(Err(AskError::Timeout));
-                }
-            }
-        }
-        slot.wait(timeout)
+        await_slot(self.proc.rt(), &slot, timeout)
+    }
+
+    /// Tell past the mailbox capacity (internal messages a process arranged).
+    pub(crate) fn force_tell(&self, msg: M) -> Result<(), TellError<M>> {
+        self.proc.force_tell(msg)
     }
 
     /// Stop the actor with [`ExitReason::Shutdown`] after its current
@@ -537,6 +599,9 @@ pub struct Ctx<A: Actor> {
     pid: Pid,
     rt: Arc<Inner>,
     idle_timeout: Option<Duration>,
+    trap_exits: bool,
+    /// Live links; clearing a flag is how `unlink` disarms both hooks.
+    links: HashMap<Pid, Arc<AtomicBool>>,
 }
 
 impl<A: Actor> std::fmt::Debug for Ctx<A> {
@@ -614,6 +679,120 @@ impl<A: Actor> Ctx<A> {
             guarded.fire(Err(failure));
             drop(err);
         }
+    }
+
+    /// Link to `pid`: when either exits, the other gets an exit signal. An
+    /// abnormal exit stops a non-trapping linked actor with
+    /// [`ExitReason::Linked`]; a trapping one gets [`Actor::exit_signal`].
+    /// Linking to a pid that is gone signals [`ExitReason::NoProc`].
+    pub fn link(&mut self, pid: Pid) {
+        let linked = self
+            .links
+            .get(&pid)
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
+        if pid == self.pid || linked {
+            return;
+        }
+        let flag = Arc::new(AtomicBool::new(true));
+        self.links.insert(pid, Arc::clone(&flag));
+        let me = self.me.clone();
+        let to_me = {
+            let flag = Arc::clone(&flag);
+            move |from: Pid, reason: &ExitReason| {
+                if flag.load(Ordering::Acquire)
+                    && let Some(me) = me.upgrade()
+                {
+                    Endpoint::signal(
+                        &*me,
+                        Signal::Exit {
+                            from,
+                            reason: reason.clone(),
+                            link: flag,
+                        },
+                    );
+                }
+            }
+        };
+        let Some(other) = self.rt.lookup(pid) else {
+            to_me(pid, &ExitReason::NoProc);
+            return;
+        };
+        other.on_exit(Box::new(to_me));
+        other.signal(Signal::Link {
+            from: self.pid,
+            link: Arc::clone(&flag),
+        });
+        let other = Arc::downgrade(&other);
+        let my_pid = self.pid;
+        if let Some(me) = self.me.upgrade() {
+            Endpoint::on_exit(
+                &*me,
+                Box::new(move |_pid, reason| {
+                    if flag.load(Ordering::Acquire)
+                        && let Some(other) = other.upgrade()
+                    {
+                        other.signal(Signal::Exit {
+                            from: my_pid,
+                            reason: reason.clone(),
+                            link: flag,
+                        });
+                    }
+                }),
+            );
+        }
+    }
+
+    /// Remove a link in both directions; a signal already in flight is
+    /// dropped too.
+    pub fn unlink(&mut self, pid: Pid) {
+        if let Some(flag) = self.links.remove(&pid) {
+            flag.store(false, Ordering::Release);
+        }
+    }
+
+    /// Spawn an actor on this runtime, linked to this one.
+    pub fn spawn_link<B: Actor>(&mut self, actor: B) -> ActorRef<B::Msg> {
+        let child = spawn(&self.rt, actor, Opts::default());
+        self.link(child.pid());
+        child
+    }
+
+    /// Turn exit signals from linked processes into [`Actor::exit_signal`]
+    /// calls instead of exits (`process_flag(trap_exit, true)`).
+    pub fn trap_exits(&mut self, trap: bool) {
+        self.trap_exits = trap;
+    }
+
+    /// Watch `pid`: when it exits, [`Actor::down`] gets a [`Down`] with its
+    /// reason ([`ExitReason::NoProc`] if it was already gone). One-way and
+    /// stackable, unlike a link.
+    pub fn monitor(&self, pid: Pid) -> MonitorRef {
+        let monitor = MonitorRef::new(self.rt.next_ref());
+        let me = self.me.clone();
+        let watch = monitor.clone();
+        let deliver = move |pid: Pid, reason: &ExitReason| {
+            if watch.is_active()
+                && let Some(me) = me.upgrade()
+            {
+                Endpoint::signal(
+                    &*me,
+                    Signal::Down(Down {
+                        monitor: watch,
+                        pid,
+                        reason: reason.clone(),
+                    }),
+                );
+            }
+        };
+        match self.rt.lookup(pid) {
+            Some(target) => target.on_exit(Box::new(deliver)),
+            None => deliver(pid, &ExitReason::NoProc),
+        }
+        monitor
+    }
+
+    pub(crate) fn inner(&self) -> &Arc<Inner> {
+        &self.rt
     }
 
     /// Spawn an actor on this actor's runtime.

@@ -604,3 +604,159 @@ fn reply_to_from_a_later_message() {
     d.tell(D::Release).unwrap();
     assert_eq!(asker.join().unwrap(), Ok("released"));
 }
+
+/// Links to / monitors a target on command and reports what reaches it.
+struct Watcher {
+    events: mpsc::Sender<String>,
+    trap: bool,
+}
+
+enum Watch {
+    Link(Pid),
+    Unlink(Pid),
+    Monitor(Pid, ReplyTo<MonitorRef>),
+}
+
+impl Actor for Watcher {
+    type Msg = Watch;
+    fn started(&mut self, ctx: &mut Ctx<Self>) {
+        ctx.trap_exits(self.trap);
+    }
+    fn handle(&mut self, msg: Watch, ctx: &mut Ctx<Self>) -> Flow {
+        match msg {
+            Watch::Link(pid) => ctx.link(pid),
+            Watch::Unlink(pid) => ctx.unlink(pid),
+            Watch::Monitor(pid, reply) => reply.reply(ctx.monitor(pid)),
+        }
+        Flow::Continue
+    }
+    fn down(&mut self, down: Down, _ctx: &mut Ctx<Self>) -> Flow {
+        self.events.send(format!("down {}", down.reason)).unwrap();
+        Flow::Continue
+    }
+    fn exit_signal(&mut self, _from: Pid, reason: ExitReason, _ctx: &mut Ctx<Self>) -> Flow {
+        self.events.send(format!("exit {reason}")).unwrap();
+        Flow::Continue
+    }
+    fn stopped(&mut self, reason: &ExitReason, _ctx: &mut Ctx<Self>) {
+        let _closed = self.events.send(format!("stopped {reason}"));
+    }
+}
+
+fn watcher(rt: &Runtime, trap: bool) -> (ActorRef<Watch>, mpsc::Receiver<String>) {
+    let (tx, rx) = mpsc::channel();
+    (rt.spawn(Watcher { events: tx, trap }), rx)
+}
+
+#[test]
+fn a_crash_propagates_over_a_link() {
+    let rt = Runtime::deterministic(1);
+    let (w, events) = watcher(&rt, false);
+    let target = rt.spawn(counter());
+    w.tell(Watch::Link(target.pid())).unwrap();
+    rt.run_until_idle();
+    target.tell(Msg::Boom).unwrap();
+    rt.run_until_idle();
+    let stopped = events.try_recv().unwrap();
+    assert!(stopped.starts_with("stopped linked"), "{stopped}");
+    assert!(stopped.ends_with("crashed: boom"), "{stopped}");
+}
+
+#[test]
+fn a_normal_exit_does_not_propagate_and_links_are_two_way() {
+    let rt = Runtime::deterministic(2);
+    let (w, events) = watcher(&rt, false);
+    let target = rt.spawn(counter());
+    w.tell(Watch::Link(target.pid())).unwrap();
+    rt.run_until_idle();
+    target.tell(Msg::Quit).unwrap();
+    rt.run_until_idle();
+    assert!(events.try_recv().is_err(), "normal exit ignored");
+    assert!(w.is_alive());
+
+    let (other, other_events) = watcher(&rt, true);
+    w.tell(Watch::Link(other.pid())).unwrap();
+    rt.run_until_idle();
+    w.kill();
+    rt.run_until_idle();
+    assert_eq!(other_events.try_recv().unwrap(), "exit killed");
+}
+
+#[test]
+fn trapping_turns_exits_into_messages_and_unlink_disarms() {
+    let rt = Runtime::deterministic(3);
+    let (w, events) = watcher(&rt, true);
+    let a = rt.spawn(counter());
+    let b = rt.spawn(counter());
+    w.tell(Watch::Link(a.pid())).unwrap();
+    w.tell(Watch::Link(b.pid())).unwrap();
+    w.tell(Watch::Unlink(b.pid())).unwrap();
+    rt.run_until_idle();
+    a.tell(Msg::Boom).unwrap();
+    b.tell(Msg::Boom).unwrap();
+    rt.run_until_idle();
+    assert_eq!(events.try_recv().unwrap(), "exit crashed: boom");
+    assert!(events.try_recv().is_err(), "unlinked b is silent");
+    assert!(w.is_alive());
+}
+
+#[test]
+fn linking_to_a_dead_pid_is_noproc() {
+    let rt = Runtime::deterministic(4);
+    let (w, events) = watcher(&rt, true);
+    let gone = rt.spawn(counter());
+    gone.tell(Msg::Quit).unwrap();
+    rt.run_until_idle();
+    w.tell(Watch::Link(gone.pid())).unwrap();
+    rt.run_until_idle();
+    assert_eq!(events.try_recv().unwrap(), "exit noproc");
+}
+
+#[test]
+fn monitors_report_down_once_and_demonitor_silences() {
+    let rt = Runtime::deterministic(5);
+    let (w, events) = watcher(&rt, false);
+    let a = rt.spawn(counter());
+    let b = rt.spawn(counter());
+    let _ma = w.ask(|r| Watch::Monitor(a.pid(), r), WAIT).unwrap();
+    let mb = w.ask(|r| Watch::Monitor(b.pid(), r), WAIT).unwrap();
+    mb.demonitor();
+    a.kill();
+    b.kill();
+    rt.run_until_idle();
+    assert_eq!(events.try_recv().unwrap(), "down killed");
+    assert!(events.try_recv().is_err());
+    assert!(w.is_alive(), "a monitor never kills the watcher");
+    let gone = w.ask(|r| Watch::Monitor(a.pid(), r), WAIT).unwrap();
+    rt.run_until_idle();
+    assert_eq!(events.try_recv().unwrap(), "down noproc");
+    drop(gone);
+}
+
+#[test]
+fn names_resolve_free_on_exit_and_are_typed() {
+    let rt = Runtime::deterministic(6);
+    let first = rt.spawn(counter());
+    let addr = rt.register("counter", &first).unwrap();
+    let second = rt.spawn(counter());
+    assert_eq!(
+        rt.register("counter", &second).unwrap_err(),
+        RegisterError::Taken(first.pid())
+    );
+    assert_eq!(
+        rt.addr::<u8>("counter").unwrap_err(),
+        RegisterError::WrongType
+    );
+    addr.tell(Msg::Bump).unwrap();
+    assert_eq!(rt.whereis::<Msg>("counter").unwrap().pid(), first.pid());
+    first.tell(Msg::Quit).unwrap();
+    rt.run_until_idle();
+    assert!(rt.whereis::<Msg>("counter").is_none());
+    assert!(addr.tell(Msg::Bump).unwrap_err().is_dead());
+    rt.register("counter", &second).unwrap();
+    assert_eq!(
+        addr.ask(Msg::Get, WAIT).unwrap(),
+        0,
+        "same Addr, new holder"
+    );
+}
