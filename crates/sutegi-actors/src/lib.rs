@@ -44,6 +44,7 @@
 //! Tests can use [`Runtime::deterministic`]: one thread, driven by the test,
 //! with a seeded choice of which runnable actor goes next.
 
+mod blocking;
 mod mailbox;
 mod names;
 mod process;
@@ -251,6 +252,10 @@ pub struct ActorStatus {
     pub mailbox_cap: usize,
     /// Messages handled so far.
     pub messages: u64,
+    /// Turns the watchdog caught running past its threshold.
+    pub long_turns: u64,
+    /// Runs on the blocking pool ([`Opts::blocking`]).
+    pub blocking: bool,
 }
 
 /// Spawn options: a name for introspection and the mailbox capacity.
@@ -258,6 +263,7 @@ pub struct ActorStatus {
 pub struct Opts {
     name: Option<Arc<str>>,
     mailbox: usize,
+    blocking: bool,
 }
 
 impl Default for Opts {
@@ -265,6 +271,7 @@ impl Default for Opts {
         Opts {
             name: None,
             mailbox: 1024,
+            blocking: false,
         }
     }
 }
@@ -277,6 +284,15 @@ impl Opts {
     /// Shown in [`Runtime::snapshot`] and `/__actors`.
     pub fn name(mut self, name: &str) -> Opts {
         self.name = Some(Arc::from(name));
+        self
+    }
+
+    /// Run this actor's turns on the blocking pool (a dirty scheduler), so
+    /// its handlers may block — on a database, a socket, a blocking `ask`.
+    /// Costs a thread hand-off per turn; use it for actors that wait, not
+    /// for hot message paths.
+    pub fn blocking(mut self) -> Opts {
+        self.blocking = true;
         self
     }
 

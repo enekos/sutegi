@@ -94,9 +94,38 @@ let rt = ActorRuntime::with_config(
 ```
 
 > [!WARNING]
-> **Handlers must not block.** A handler that sleeps or waits on I/O holds a
-> scheduler thread for that long. `ask` is refused inside a handler with
-> `AskError::WouldBlock` — use `ctx.request` (below).
+> **Ordinary handlers must not block.** A handler that sleeps or waits on
+> I/O holds a scheduler thread for that long. `ask` is refused inside one
+> with `AskError::WouldBlock` — use `ctx.request` (below), or make the actor
+> a blocking one.
+
+### Blocking work: dirty schedulers and the watchdog
+
+sutegi's database driver, HTTP client and mailers block. Three tools keep
+that off the scheduler threads:
+
+```rust
+// An actor whose handlers block: its turns run on the blocking pool.
+let repo = rt.spawn_opts(Repo::new(pg), ActorOpts::new().blocking());
+
+// One blocking call from an ordinary actor; the result comes back as a message.
+ctx.spawn_blocking(move || pg.query("SELECT ..."), Msg::Rows);
+```
+
+- **`ActorOpts::blocking()`** — the BEAM's dirty schedulers. The actor's
+  turns run on a growable pool (`ActorConfig::blocking_threads`, default
+  64; threads start on demand and retire after 10 s idle). Its handlers may
+  sleep, wait on I/O, or `ask` other actors. Each turn costs a thread
+  hand-off, so keep hot message paths on ordinary actors.
+- **`ctx.spawn_blocking(job, wrap)`** runs `job` on the same pool and
+  delivers `wrap(Ok(value))` — or `wrap(Err(panic message))` — to the actor.
+- **The watchdog** (`ActorConfig::watchdog`, default 20 ms) is Go's sysmon:
+  it samples each worker's turn counter, and a turn that outlives the
+  threshold is counted in `long_turns` (per actor and per runtime, in
+  `/__actors`). The stuck worker's queued actors move to where idle workers
+  can take them, and if every worker is stuck a helper thread runs the
+  backlog until they free up. A blocking handler on an ordinary actor then
+  costs latency, not a stalled runtime — and shows up by name.
 
 ## Timers, requests and idle actors
 
@@ -328,7 +357,10 @@ where the runtime pays off.
 - Timers are a heap, not a wheel: `O(log n)` per timer; cancelled timers
   stay queued until their deadline.
 - Handlers can't be preempted: fairness is per message, so one handler that
-  loops for a second holds its worker for a second.
+  loops for a second holds its worker for a second. The watchdog moves other
+  actors off that worker, but cannot stop the loop.
+- Blocking-pool threads are not joined at shutdown: a job blocked on I/O
+  forever keeps its thread until the process exits.
 - No distribution (PG is the bus, per the cross-pod posture) and no hot
   code reload.
 - Supervision rests on `catch_unwind`, so it needs `panic = "unwind"` (the

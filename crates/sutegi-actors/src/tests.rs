@@ -760,3 +760,121 @@ fn names_resolve_free_on_exit_and_are_typed() {
         "same Addr, new holder"
     );
 }
+
+/// Sleeps on request: a handler that blocks.
+struct Sleeper {
+    peer: Option<ActorRef<Msg>>,
+}
+
+enum Nap {
+    For(Duration),
+    AskPeer(ReplyTo<Result<u64, AskError>>),
+    Offload(mpsc::Sender<Result<u32, String>>, bool),
+    Done(mpsc::Sender<Result<u32, String>>, Result<u32, String>),
+}
+
+impl Actor for Sleeper {
+    type Msg = Nap;
+    fn handle(&mut self, msg: Nap, ctx: &mut Ctx<Self>) -> Flow {
+        match msg {
+            Nap::For(d) => std::thread::sleep(d),
+            Nap::AskPeer(reply) => {
+                let peer = self.peer.as_ref().unwrap();
+                reply.reply(peer.ask(Msg::Get, WAIT));
+            }
+            Nap::Offload(to, panics) => ctx.spawn_blocking(
+                move || {
+                    std::thread::sleep(Duration::from_millis(5));
+                    assert!(!panics, "job blew up");
+                    7
+                },
+                move |outcome| Nap::Done(to, outcome),
+            ),
+            Nap::Done(to, outcome) => to.send(outcome).unwrap(),
+        }
+        Flow::Continue
+    }
+}
+
+#[test]
+fn blocking_actors_leave_the_workers_free_and_may_ask() {
+    let rt = Runtime::with_config(Config::new().workers(1).watchdog(None));
+    let c = rt.spawn(counter());
+    let sleeper = rt.spawn_opts(
+        Sleeper {
+            peer: Some(c.clone()),
+        },
+        Opts::new().blocking(),
+    );
+    assert!(sleeper.status().blocking);
+    sleeper.tell(Nap::For(Duration::from_millis(300))).unwrap();
+    let started = Instant::now();
+    for _ in 0..10 {
+        c.ask(Msg::Get, WAIT).unwrap();
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "the worker was free"
+    );
+    assert_eq!(sleeper.ask(Nap::AskPeer, WAIT).unwrap(), Ok(0));
+    assert!(rt.stats().blocking_threads >= 1);
+}
+
+#[test]
+fn spawn_blocking_returns_results_and_panics_as_messages() {
+    let rt = Runtime::new();
+    let s = rt.spawn(Sleeper { peer: None });
+    let (tx, rx) = mpsc::channel();
+    s.tell(Nap::Offload(tx.clone(), false)).unwrap();
+    assert_eq!(rx.recv_timeout(WAIT).unwrap(), Ok(7));
+    s.tell(Nap::Offload(tx, true)).unwrap();
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        Err("job blew up".to_string())
+    );
+    assert!(s.is_alive(), "a panicking job does not crash the actor");
+}
+
+#[test]
+fn spawn_blocking_runs_inline_on_a_deterministic_runtime() {
+    let rt = Runtime::deterministic(8);
+    let s = rt.spawn(Sleeper { peer: None });
+    let (tx, rx) = mpsc::channel();
+    s.tell(Nap::Offload(tx, false)).unwrap();
+    rt.run_until_idle();
+    assert_eq!(rx.try_recv().unwrap(), Ok(7));
+}
+
+#[test]
+fn the_watchdog_flags_long_turns_and_rescues_actors_behind_them() {
+    let rt = Runtime::with_config(
+        Config::new()
+            .workers(1)
+            .watchdog(Some(Duration::from_millis(10))),
+    );
+    let bad = rt.spawn(Sleeper { peer: None });
+    let c = rt.spawn(counter());
+    c.ask(Msg::Get, WAIT).unwrap();
+    bad.tell(Nap::For(Duration::from_millis(500))).unwrap();
+    wait_until(|| bad.status().state == ActorState::Running);
+    let started = Instant::now();
+    assert_eq!(c.ask(Msg::Get, WAIT).unwrap(), 0);
+    assert!(
+        started.elapsed() < Duration::from_millis(400),
+        "a helper ran the counter while the only worker slept: {:?}",
+        started.elapsed()
+    );
+    wait_until(|| bad.status().long_turns == 1);
+    assert!(rt.stats().long_turns >= 1);
+}
+
+#[test]
+fn shutdown_with_a_blocking_actor_is_prompt() {
+    let rt = Runtime::new();
+    let (actor, exits) = watched();
+    rt.spawn_opts(actor, Opts::new().blocking());
+    let started = Instant::now();
+    rt.shutdown();
+    assert_eq!(exits.recv_timeout(WAIT).unwrap(), ExitReason::Shutdown);
+    assert!(started.elapsed() < Duration::from_secs(1));
+}

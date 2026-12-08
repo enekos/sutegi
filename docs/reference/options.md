@@ -50,5 +50,7 @@ App::new("api")
 | `ActorConfig::workers` | one per core | Actor scheduler threads. |
 | `ActorConfig::budget` | 64 | Messages an actor handles per turn before yielding its worker. |
 | `ActorConfig::spin` | 50 µs | How long an idle worker looks for work before parking. |
+| `ActorConfig::blocking_threads` | 64 | Cap on the blocking pool (blocking actors, `spawn_blocking`). |
+| `ActorConfig::watchdog` | 20 ms | A turn longer than this is a long turn; `None` disables the watchdog. |
 
 Pool sizes are constructor arguments rather than builder methods: `Db::open_pool(path, n)` and `Pg::from_env(n)`. Size the Postgres pool with the advisory-lock note in mind — a held lock uses its own dedicated connection, outside the pool.

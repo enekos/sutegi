@@ -155,6 +155,8 @@ pub(crate) struct Process<A: Actor> {
     /// across threads without `unsafe`.
     live: Mutex<Option<Live<A>>>,
     messages: AtomicU64,
+    long_turns: AtomicU64,
+    blocking: bool,
     exit: Mutex<ExitState>,
     rt: Arc<Inner>,
     me: Weak<Process<A>>,
@@ -197,6 +199,8 @@ pub(crate) fn spawn<A: Actor>(rt: &Arc<Inner>, actor: A, opts: Opts) -> ActorRef
             armed: None,
         })),
         messages: AtomicU64::new(0),
+        long_turns: AtomicU64::new(0),
+        blocking: opts.blocking,
         exit: Mutex::new(ExitState::default()),
         rt: Arc::clone(rt),
         me: me.clone(),
@@ -386,6 +390,8 @@ impl<A: Actor> Runnable for Process<A> {
             mailbox_len: self.mailbox.len(),
             mailbox_cap: self.mailbox.cap(),
             messages: self.messages.load(Ordering::Relaxed),
+            long_turns: self.long_turns.load(Ordering::Relaxed),
+            blocking: self.blocking,
         }
     }
 
@@ -399,6 +405,14 @@ impl<A: Actor> Runnable for Process<A> {
 
     fn on_exit(&self, hook: ExitHook) {
         Endpoint::on_exit(self, hook);
+    }
+
+    fn is_blocking(&self) -> bool {
+        self.blocking
+    }
+
+    fn note_long_turn(&self) {
+        self.long_turns.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -793,6 +807,22 @@ impl<A: Actor> Ctx<A> {
 
     pub(crate) fn inner(&self) -> &Arc<Inner> {
         &self.rt
+    }
+
+    /// Run `job` on the blocking pool and get its result back as a message
+    /// built by `wrap` — `Err` carries the panic message if `job` panicked.
+    /// The way to do one blocking call from an ordinary actor.
+    pub fn spawn_blocking<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> T + Send + 'static,
+        wrap: impl FnOnce(Result<T, String>) -> A::Msg + Send + 'static,
+    ) {
+        let me = self.myself();
+        self.rt.spawn_blocking(Box::new(move || {
+            let outcome = catch_unwind(AssertUnwindSafe(job)).map_err(|p| panic_message(&p));
+            // A requester that exited has nobody to tell.
+            let _dead = me.proc.force_tell(wrap(outcome));
+        }));
     }
 
     /// Spawn an actor on this actor's runtime.
