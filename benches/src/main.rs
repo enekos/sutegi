@@ -577,7 +577,11 @@ struct ActorBench {
 
 impl sutegi::actors::Actor for ActorBench {
     type Msg = ActorBenchMsg;
-    fn handle(&mut self, msg: ActorBenchMsg) {
+    fn handle(
+        &mut self,
+        msg: ActorBenchMsg,
+        _ctx: &mut sutegi::actors::Ctx<Self>,
+    ) -> sutegi::actors::Flow {
         match msg {
             ActorBenchMsg::Add => self.n += 1,
             ActorBenchMsg::Get(reply) => reply.reply(self.n),
@@ -588,6 +592,7 @@ impl sutegi::actors::Actor for ActorBench {
                 peer.tell(ActorBenchMsg::Hit(left - 1, done)).unwrap();
             }
         }
+        sutegi::actors::Flow::Continue
     }
 }
 
@@ -596,15 +601,16 @@ fn actor_bench() -> ActorBench {
 }
 
 fn actor_benches(suite: &mut Suite) {
-    use sutegi::actors::{Opts, spawn, spawn_opts};
+    use sutegi::actors::{Opts, Runtime};
     let wait = Duration::from_secs(10);
+    let rt = Runtime::new();
 
-    let counter = spawn(actor_bench());
+    let counter = rt.spawn(actor_bench());
     bench(suite, "actors_ask", || {
         keep(counter.ask(ActorBenchMsg::Get, wait).unwrap());
     });
 
-    let burst = spawn_opts(actor_bench(), Opts::new().mailbox(2048));
+    let burst = rt.spawn_opts(actor_bench(), Opts::new().mailbox(2048));
     bench(suite, "actors_tell_1k", || {
         for _ in 0..1000 {
             burst.tell(ActorBenchMsg::Add).unwrap();
@@ -612,8 +618,8 @@ fn actor_benches(suite: &mut Suite) {
         keep(burst.ask(ActorBenchMsg::Get, wait).unwrap());
     });
 
-    let a = spawn(actor_bench());
-    let b = spawn(actor_bench());
+    let a = rt.spawn(actor_bench());
+    let b = rt.spawn(actor_bench());
     a.tell(ActorBenchMsg::Peer(b.clone())).unwrap();
     b.tell(ActorBenchMsg::Peer(a.clone())).unwrap();
     bench(suite, "actors_pingpong_100", || {
@@ -621,12 +627,11 @@ fn actor_benches(suite: &mut Suite) {
         a.tell(ActorBenchMsg::Hit(100, tx)).unwrap();
         rx.recv_timeout(wait).unwrap();
     });
-    a.stop();
-    b.stop();
 
     bench(suite, "actors_spawn_ask", || {
-        let fresh = spawn_opts(actor_bench(), Opts::new().mailbox(4));
+        let fresh = rt.spawn_opts(actor_bench(), Opts::new().mailbox(4));
         keep(fresh.ask(ActorBenchMsg::Get, wait).unwrap());
         fresh.stop();
     });
+    rt.shutdown();
 }

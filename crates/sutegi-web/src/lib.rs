@@ -765,18 +765,16 @@ impl App {
         self.ws(pattern, doc, ws)
     }
 
-    /// Mount an actor registry at `GET /__actors`: live state, mailbox
-    /// depth, and restart counts for every registered actor — the
+    /// Mount an actor runtime at `GET /__actors`: scheduler counters plus
+    /// state, mailbox depth, and message count for every live actor — the
     /// Observer-lite half of the agent contract, gated by
-    /// [`App::ops_guard`] like the rest of the `/__` surface. Clone the
-    /// registry from [`sutegi_actors::Supervisor::registry`] (or
-    /// [`sutegi_actors::Opts::registry`]) before starting the tree.
+    /// [`App::ops_guard`] like the rest of the `/__` surface.
     #[cfg(feature = "actors")]
-    pub fn actors(self, registry: sutegi_actors::Registry) -> App {
+    pub fn actors(self, runtime: sutegi_actors::Runtime) -> App {
         self.get(
             "/__actors",
-            "Live actor process status: state, mailbox depth, restarts.",
-            move |_c: &Ctx| json(200, &registry.snapshot_json()),
+            "Live actors: scheduler counters, state, mailbox depth, messages.",
+            move |_c: &Ctx| json(200, &runtime.snapshot_json()),
         )
     }
 
@@ -3223,5 +3221,36 @@ mod tests {
             ),
         ]);
         let _ = App::new("t").tool("t", "a tool", schema, |_c, a| Ok(a));
+    }
+
+    #[cfg(feature = "actors")]
+    #[test]
+    fn actors_endpoint_reports_live_actors() {
+        struct Named;
+        impl sutegi_actors::Actor for Named {
+            type Msg = ();
+            fn handle(
+                &mut self,
+                _msg: (),
+                _ctx: &mut sutegi_actors::Ctx<Self>,
+            ) -> sutegi_actors::Flow {
+                sutegi_actors::Flow::Continue
+            }
+        }
+        let rt = sutegi_actors::Runtime::deterministic(1);
+        rt.spawn_opts(Named, sutegi_actors::Opts::new().name("named"));
+        let svc = App::new("t").ops_public().actors(rt.clone()).service();
+        let resp = svc(Request {
+            path: "/__actors".into(),
+            headers: vec![("host".to_string(), "localhost".to_string())],
+            ..req(Method::Get, b"")
+        });
+        assert_eq!(resp.status, 200);
+        let Body::Full(bytes) = resp.body else {
+            panic!("actors body")
+        };
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("\"named\""), "{text}");
+        assert!(text.contains("\"runtime\""), "{text}");
     }
 }

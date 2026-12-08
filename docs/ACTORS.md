@@ -1,14 +1,15 @@
 # Actors & supervision
 
-`sutegi-actors` (facade feature `actors`) is the OTP half of the stack:
-isolated actor processes with typed mailboxes, and supervision trees that
-restart them when they crash. Zero third-party deps — `std::thread` +
-`std::sync::mpsc` only.
+`sutegi-actors` (facade feature `actors`) is the BEAM half of the stack:
+lightweight, isolated actor processes multiplexed over a few scheduler
+threads, and supervision trees that restart them when they crash. Zero
+third-party deps and no async runtime — a handler is a plain `fn` that runs
+to completion.
 
 ## The actor primitive (GenServer analog)
 
 An `Actor` owns its state outright — no locks, no `Sync` bound on the state.
-Other threads hold an `ActorRef` and communicate by message:
+Other code holds an `ActorRef` and communicates by message:
 
 ```rust
 use sutegi::prelude::*;
@@ -22,33 +23,97 @@ enum Msg {
 
 impl Actor for Counter {
     type Msg = Msg;
-    fn handle(&mut self, msg: Msg) {
+    fn handle(&mut self, msg: Msg, _ctx: &mut ActorCtx<Self>) -> Flow {
         match msg {
             Msg::Bump => self.n += 1,
             Msg::Get(reply) => reply.reply(self.n),
         }
+        Flow::Continue
     }
 }
 
-let counter = spawn(Counter { n: 0 });
+let rt = ActorRuntime::new();                              // one scheduler thread per core
+let counter = rt.spawn(Counter { n: 0 });
 counter.tell(Msg::Bump)?;                                  // cast
 let n = counter.ask(Msg::Get, Duration::from_secs(1))?;    // call
 ```
 
+- **`handle` returns a `Flow`**: `Flow::Continue`, or `Flow::Stop(reason)`
+  (`Flow::stop()` for a normal exit). Queued messages are dropped on exit.
+- **`Ctx`** is the actor's view of itself: `ctx.myself()` (a ref to hand to
+  others), `ctx.pid()`, `ctx.spawn(..)` onto the same runtime.
 - **Bounded mailbox** (default 1024, `ActorOpts::mailbox`). A full mailbox
-  fails `tell` fast with `TellError::Full` — backpressure is explicit, never
-  a hidden unbounded queue.
-- **Let it crash.** A panic inside `handle` (or `started`) is caught with
-  `catch_unwind` — the same posture as the ws reactor — kills only that
+  fails `tell` at once with `TellError::Full(msg)` — the message comes back,
+  so the caller can retry or reroute without cloning. A dead actor gives
+  `TellError::Dead(msg)`.
+- **`ask` fails fast.** `ReplyTo` is a must-use token: dropping it without
+  replying — or the actor dying with the request queued — fails the asker
+  with `AskError::NoReply` immediately instead of at the timeout. The actor
+  may also keep the token and reply from a later message.
+- **Let it crash.** A panic inside a callback is caught, kills only that
   actor, and is reported as `ExitReason::Crashed(msg)`. Unsupervised, that's
   final; supervised, it's a restart signal.
-- **Lifecycle hooks**: `started()` on every (re)start, `stopped(&reason)` on
-  every exit — including after crashes.
-- `stop()` never blocks — safe from inside the actor's own `handle`, even
-  with a full mailbox. Already-queued messages drain first (at most one
-  mailbox-worth), then the actor exits.
-- An unsupervised actor registered with `ActorOpts::registry` leaves the
-  registry when it exits.
+- **Exit reasons** follow Erlang: `Normal`, `Shutdown` (`ActorRef::stop`, a
+  supervisor, runtime shutdown), `Killed` (`ActorRef::kill`),
+  `Crashed(msg)`, `Error(msg)`. `is_abnormal()` is everything but `Normal`
+  and `Shutdown`.
+- **Handles don't keep actors alive.** An actor runs until it returns
+  `Flow::Stop`, crashes, or is stopped; dropping every `ActorRef` does not
+  stop it. `Runtime::snapshot` lists every live actor, so an orphan is
+  visible rather than silent.
+- **Lifecycle hooks**: `started(ctx)` before the first message, and
+  `stopped(&reason, ctx)` on every exit — including after crashes.
+
+## The runtime
+
+`ActorRuntime` (`sutegi_actors::Runtime`) is a pool of scheduler threads
+plus the table of every live actor. An actor is a few hundred bytes, not a
+thread: a million of them fit in well under a gigabyte.
+
+- **Turns.** An actor with mail is queued on a worker; the worker runs one
+  turn of up to `budget` messages (default 64), then moves on — the BEAM's
+  reductions, counted in messages. A hot actor goes to the back of the queue
+  instead of starving its neighbours.
+- **Hand-off.** A message sent from inside a handler schedules its receiver
+  into the sender's "next" slot, so a request/response pair runs back to back
+  on one warm core with no thread wake-up.
+- **Work stealing.** An idle worker takes half of a busy worker's queue
+  before parking; at most half the workers spin looking for work at a time.
+- **Shutdown.** `Runtime::shutdown()` — or dropping the last clone — stops
+  every actor with `ExitReason::Shutdown`, waits up to the configured
+  timeout, then stops the workers.
+
+```rust
+let rt = ActorRuntime::with_config(
+    ActorConfig::new()
+        .workers(8)                               // default: one per core
+        .budget(64)                               // messages per turn
+        .spin(Duration::from_micros(50))          // idle busy-wait before parking
+        .shutdown_timeout(Duration::from_secs(5)),
+);
+```
+
+> [!WARNING]
+> **Handlers must not block.** A handler that sleeps or waits on I/O holds a
+> scheduler thread for that long. A blocking `ask` from inside a handler is
+> allowed but holds its worker until the reply — on a one-worker runtime,
+> asking an actor that needs that worker times out.
+
+### Deterministic tests
+
+`ActorRuntime::deterministic(seed)` runs nothing until the test drives it.
+`run_until_idle()` runs turns until no actor is runnable, picking the next
+runnable actor in an order fixed by `seed`, and `ask` drives the runtime
+until its reply arrives. The same seed replays the same interleaving; a loop
+over seeds explores others.
+
+```rust
+let rt = ActorRuntime::deterministic(42);
+let counter = rt.spawn(Counter { n: 0 });
+counter.tell(Msg::Bump)?;
+rt.run_until_idle();
+assert_eq!(counter.ask(Msg::Get, Duration::ZERO)?, 1);
+```
 
 ## Supervision trees
 
@@ -62,44 +127,42 @@ let sup = Supervisor::new("pipeline")
             .restart(Restart::Transient)
             .backoff(Duration::from_millis(250)),
     )
-    .start()
+    .start(&rt)
     .expect("every child started");
 ```
 
 - **Restart policies** (`Restart`): `Permanent` (always), `Transient` (only
-  on crash), `Temporary` (never).
+  on an abnormal exit), `Temporary` (never).
 - **Strategies** (`Strategy`): `OneForOne`, `RestForOne` (the crashed child +
   everything started after it), `OneForAll`. Dependents are stopped in
   reverse order and restarted in start order.
 - **Clean state on restart.** The child factory re-runs on every restart, so
-  a crashed child comes back as a fresh value — never with the poisoned
-  state it died holding.
+  a crashed child comes back as a fresh value — and as a new process with a
+  new pid.
 - **Intensity cap.** More than `max` restart events inside `window` → the
-  supervisor stops all children and enters `SupervisorState::Failed`. A
-  crash-looping child can't burn a thread forever.
-- **Backoff** per child: fixed delay before a restart, blocking the
-  supervisor loop (deliberately simple).
+  supervisor stops all children and enters `SupervisorState::Failed`.
+- **Backoff** per child: a fixed delay before a restart.
 - `SupervisorHandle::child_ref::<M>(name)` — the `whereis` analog. Re-fetch
-  after a crash: an old ref still points at the dead generation's queue.
+  after a crash: an old ref points at the dead process.
 - **Panicking factories are crashes.** A factory that panics on a restart
   counts toward intensity like any other crash. One that panics on the first
-  start makes `Supervisor::start()` return `Err(StartError)` (children
-  already started are stopped again) — the OTP `init` failure.
-- `Supervisor::start()` returns only after every child's first generation is
-  up, so `child_ref` works immediately.
+  start makes `start` return `Err(StartError)` (children already started are
+  stopped again) — the OTP `init` failure.
+- `status()` reports each child's current pid, restart count and how its
+  last generation ended.
 
-What the supervisor thread does with each child exit:
+What the supervisor does with each child exit:
 
 ```mermaid
 flowchart TD
-    X["child thread exits: panic caught, or stopped"] --> E["Exit with id, generation, reason sent to the supervisor"]
-    E --> S{"stale generation?"}
-    S -->|yes| IG["ignored"]
-    S -->|no| P{"restart policy"}
-    P -->|"Temporary, or Transient after a clean stop"| DOWN["child stays down"]
-    P -->|"Permanent, or Transient after a crash"| I{"more than max restarts in window?"}
+    X["child exits: returned Stop, stopped, or panicked"] --> E["exit hook sends pid + reason to the supervisor"]
+    E --> S{"pid of the current generation?"}
+    S -->|no| IG["ignored"]
+    S -->|yes| P{"restart policy"}
+    P -->|"Temporary, or Transient after a clean exit"| DOWN["child stays down"]
+    P -->|"Permanent, or Transient after an abnormal exit"| I{"more than max restarts in window?"}
     I -->|yes| FAIL["stop every child in reverse order, supervisor Failed"]
-    I -->|no| BO["sleep the child's backoff"]
+    I -->|no| BO["wait the child's backoff"]
     BO --> ST{"strategy"}
     ST -->|OneForOne| R1["the exited child"]
     ST -->|RestForOne| R2["it and every later sibling"]
@@ -107,52 +170,57 @@ flowchart TD
     R1 & R2 & R3 --> RS["stop the set in reverse order, restart in start order from the factory"]
 ```
 
-Supervisors do not nest: a `ChildSpec` builds an `Actor`, so the tree is one
-supervisor deep.
-
-Stopping is cooperative (OTP's infinite shutdown timeout): `sup.stop()`
-stops children in reverse order and waits for their threads.
+Stopping is cooperative: `sup.stop()` stops children in reverse order and
+waits for each exit.
 
 ## Observability (`/__actors`)
 
-Every actor can register into a clone-cheap `Registry` — supervised children
-do so automatically:
-
 ```rust
-let sup = Supervisor::new("pipeline").child(/* … */).start()?;
-let registry = sup.registry();
-
 App::new("myapp")
-    .actors(registry)   // GET /__actors
+    .actors(rt.clone())   // GET /__actors
     // …
     .serve()
 ```
 
 ```json
-[
-  {
-    "id": 1,
-    "name": "worker-1",
-    "state": "running",
-    "restarts": 2,
-    "mailbox_len": 0,
-    "mailbox_cap": 1024,
-    "last_error": "connection reset"
-  }
-]
+{
+  "runtime": { "workers": 8, "actors": 2, "queued": 0, "idle_workers": 7 },
+  "actors": [
+    { "pid": 1, "name": "worker-1", "state": "idle",
+      "mailbox_len": 0, "mailbox_cap": 1024, "messages": 4211 }
+  ]
+}
 ```
 
 `/__actors` is gated by `App::ops_guard` like the rest of the `/__` surface
 (`403` when no guard is set, unless `App::ops_public()`).
-Unsupervised actors opt in with `spawn_opts(actor, ActorOpts::new().name(..).registry(&reg))`.
+
+## Numbers
+
+From `examples/actors-load` on an M-series laptop (release build, one worker
+per core), against the thread-per-actor design it replaced:
+
+| | thread per actor | runtime |
+|---|---|---|
+| idle actors | ~20 KB each; 10,000 fail to spawn | ~0.7–0.8 KB each; 1,000,000 fine |
+| ping-pong hop | ~2.0 µs | ~65 ns |
+| ring, 1,000 actors | ~0.5 M hops/s | ~15 M hops/s |
+| fan-in, 8 producers | ~3.3 M msgs/s | ~11–12 M msgs/s |
+| `ask` from a plain thread | ~4.4 µs | ~4.3–5 µs |
+| 1,000 `tell`s from a plain thread | ~25 µs | ~40–45 µs |
+| skynet, 1,111,111 actors | — | ~0.5 s |
+
+An `ask` from outside the runtime still costs two thread wake-ups, and a burst
+of `tell`s from a plain thread pays for a locked mailbox and for the actor
+moving between workers as it drains and idles. Messages between actors are
+where the runtime pays off.
 
 ## Honest limits
 
-- One OS thread per actor. This is supervision and fault isolation, not
-  BEAM-scale lightweight processes — thousands of actors, not millions.
-- No process links/monitors beyond the supervisor relationship, no
-  distribution (PG is the bus, per the cross-pod posture), no hot code
-  reload.
+- Handlers can't be preempted: fairness is per message, so one handler that
+  loops for a second holds its worker for a second.
+- No distribution (PG is the bus, per the cross-pod posture) and no hot
+  code reload.
 - Supervision rests on `catch_unwind`, so it needs `panic = "unwind"` (the
   Rust default). An app that sets `panic = "abort"` in its own release
   profile turns every actor crash into a process exit.

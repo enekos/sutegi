@@ -128,7 +128,7 @@ RFC 6455 sockets on a kqueue/epoll reactor (80k idle conns, zero threads), Phoen
 
 ### Actors & supervision
 
-Typed mailboxes, OTP restart policies and strategies, live status at /\_\_actors.
+A million lightweight processes on an M:N scheduler, OTP restart policies and strategies, live status at /\_\_actors.
 
 ### Search & embeddings
 

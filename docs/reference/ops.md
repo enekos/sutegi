@@ -8,7 +8,7 @@ App::new("api")
     .state(db)
     .readiness(move || ready.query("SELECT 1", &[]).is_ok())
     .register_capabilities(caps)
-    .actors(sup.registry())                   // GET /__actors  (feature "actors")
+    .actors(actor_runtime.clone())            // GET /__actors  (feature "actors")
     .get("/__migrations", "Migration status + drift.",
          move |_| json(200, &report))          // your own /__-mounted route
     .ops_guard(|req| gate(req))                // gates every /__ EXCEPT the probes

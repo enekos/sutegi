@@ -37,3 +37,12 @@ validate_schema
 # out these benches match master. update_builder stays gated (back at parity).
 query_builder
 query_builder_wide
+
+# +~60-75% and intended for now: a burst of tells from a plain (non-actor)
+# thread. Actors moved from a thread each to an M:N scheduler, so an actor that
+# drains faster than its producer goes idle and is re-scheduled onto whichever
+# worker is free, and its mailbox is a Mutex'd queue instead of a dedicated
+# thread's lock-free channel. Everything between actors got 15-25x faster
+# (actors_pingpong_100) and memory per actor fell ~25x; the lock-free mailbox
+# layer of the actor stack targets this one.
+actors_tell_1k

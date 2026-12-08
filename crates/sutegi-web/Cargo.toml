@@ -40,7 +40,7 @@ validate = ["dep:sutegi-validate"]
 ws = ["dep:sutegi-ws"]
 # `App::channels` — Phoenix-style channels mounted on a ws endpoint + /__channels.
 channels = ["ws", "dep:sutegi-channels"]
-# `App::actors` — mount an actor Registry at /__actors.
+# `App::actors` — mount an actor Runtime at /__actors.
 actors = ["dep:sutegi-actors"]
 # OpenTelemetry server span per request (W3C traceparent in), /__traces.
 otel = ["dep:sutegi-otel"]

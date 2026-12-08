@@ -490,10 +490,10 @@ pub mod prelude {
 
     #[cfg(feature = "actors")]
     pub use sutegi_actors::{
-        Actor, ActorRef, ActorState, ActorStatus, AskError, ChildSpec, ExitReason,
-        Opts as ActorOpts, Registry as ActorRegistry, ReplyTo, Restart, StartError, Strategy,
-        Supervisor, SupervisorHandle, SupervisorState, SupervisorStatus, TellError, spawn,
-        spawn_opts,
+        Actor, ActorRef, ActorState, ActorStatus, AskError, ChildSpec, ChildStatus,
+        Config as ActorConfig, Ctx as ActorCtx, ExitReason, Flow, Opts as ActorOpts, Pid, ReplyTo,
+        Restart, Runtime as ActorRuntime, StartError, Strategy, Supervisor, SupervisorHandle,
+        SupervisorState, SupervisorStatus, TellError,
     };
 
     #[cfg(feature = "presence")]
