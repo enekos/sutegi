@@ -95,9 +95,47 @@ let rt = ActorRuntime::with_config(
 
 > [!WARNING]
 > **Handlers must not block.** A handler that sleeps or waits on I/O holds a
-> scheduler thread for that long. A blocking `ask` from inside a handler is
-> allowed but holds its worker until the reply — on a one-worker runtime,
-> asking an actor that needs that worker times out.
+> scheduler thread for that long. `ask` is refused inside a handler with
+> `AskError::WouldBlock` — use `ctx.request` (below).
+
+## Timers, requests and idle actors
+
+```rust
+// Timers: one heap and one thread per runtime, not a thread per timer.
+let t = counter.send_after(Duration::from_secs(5), Msg::Bump);   // or ctx.send_after(..)
+t.cancel();
+
+// Ask from inside a handler without blocking (gen_server:send_request):
+// the outcome comes back as a message, exactly once.
+ctx.request(&db, DbMsg::Load, Duration::from_secs(1), Msg::Loaded);
+// … later, in handle:
+Msg::Loaded(Ok(row)) => { /* reply arrived */ }
+Msg::Loaded(Err(AskError::Timeout)) => { /* or Full, Dead, NoReply */ }
+
+// Expire a session after 30 minutes without mail.
+fn started(&mut self, ctx: &mut ActorCtx<Self>) {
+    ctx.set_idle_timeout(Some(Duration::from_secs(30 * 60)));
+}
+fn idle(&mut self, _ctx: &mut ActorCtx<Self>) -> Flow {
+    Flow::stop()
+}
+```
+
+- **`send_after`** delivers a message after a delay. Timer messages bypass
+  the mailbox capacity — the actor that set them already bounds how many
+  there are. A dead target simply misses its timer.
+- **`ctx.request`** never blocks: the reply, or why there is none (`Full`,
+  `Dead`, `NoReply`, `Timeout`), arrives as one message built by your
+  wrapper.
+- **Idle timeout** (`ctx.set_idle_timeout`): `Actor::idle` runs once no
+  message has arrived for that long — once per quiet spell, reset by the next
+  message, like a GenServer timeout.
+- **`Flow::Hibernate`** keeps the actor running but gives back the buffers
+  its turns grew: return it from the last message of a burst before a long
+  quiet period.
+- On a deterministic runtime time is virtual: `rt.advance(d)` moves the
+  clock, fires what came due and runs until idle, so timeout logic tests in
+  microseconds.
 
 ### Deterministic tests
 
@@ -217,6 +255,8 @@ where the runtime pays off.
 
 ## Honest limits
 
+- Timers are a heap, not a wheel: `O(log n)` per timer; cancelled timers
+  stay queued until their deadline.
 - Handlers can't be preempted: fairness is per message, so one handler that
   loops for a second holds its worker for a second.
 - No distribution (PG is the bus, per the cross-pod posture) and no hot

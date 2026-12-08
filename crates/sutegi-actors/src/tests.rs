@@ -311,14 +311,16 @@ fn a_hot_actor_cannot_starve_others_on_one_worker() {
     hot.stop();
 }
 
-/// Spawns a child and relays the answer through `myself`.
+/// Spawns a child and asks it without blocking: the answer comes back as a
+/// message.
 struct Parent {
-    got: mpsc::Sender<u64>,
+    got: mpsc::Sender<Result<u64, AskError>>,
 }
 
 enum ParentMsg {
     Go,
-    Answer(u64),
+    AskDead,
+    Answer(Result<u64, AskError>),
 }
 
 impl Actor for Parent {
@@ -328,26 +330,17 @@ impl Actor for Parent {
             ParentMsg::Go => {
                 let child = ctx.spawn(counter());
                 child.tell(Msg::Bump).unwrap();
-                let me = ctx.myself();
-                let relay = ctx.spawn(Forward { to: me });
-                relay.tell(child).unwrap();
+                assert_eq!(child.ask(Msg::Get, WAIT), Err(AskError::WouldBlock));
+                ctx.request(&child, Msg::Get, WAIT, ParentMsg::Answer);
+            }
+            ParentMsg::AskDead => {
+                let child = ctx.spawn(counter());
+                child.tell(Msg::Quit).unwrap();
+                ctx.request(&child, Msg::Ignore, WAIT, ParentMsg::Answer);
             }
             ParentMsg::Answer(n) => self.got.send(n).unwrap(),
         }
         Flow::Continue
-    }
-}
-
-struct Forward {
-    to: ActorRef<ParentMsg>,
-}
-
-impl Actor for Forward {
-    type Msg = ActorRef<Msg>;
-    fn handle(&mut self, child: ActorRef<Msg>, _ctx: &mut Ctx<Self>) -> Flow {
-        let n = child.ask(Msg::Get, WAIT).unwrap();
-        self.to.tell(ParentMsg::Answer(n)).unwrap();
-        Flow::stop()
     }
 }
 
@@ -357,7 +350,155 @@ fn ctx_spawns_and_addresses_itself() {
     let (got_tx, got) = mpsc::channel();
     let parent = rt.spawn(Parent { got: got_tx });
     parent.tell(ParentMsg::Go).unwrap();
-    assert_eq!(got.recv_timeout(WAIT).unwrap(), 1);
+    assert_eq!(got.recv_timeout(WAIT).unwrap(), Ok(1));
+    // Dead before or after queueing, or dropping the token: never a hang.
+    parent.tell(ParentMsg::AskDead).unwrap();
+    let outcome = got.recv_timeout(WAIT).unwrap();
+    assert!(
+        matches!(outcome, Err(AskError::Dead | AskError::NoReply)),
+        "{outcome:?}"
+    );
+}
+
+/// Asks a mute actor with a short timeout, on virtual time.
+struct Requester {
+    target: Option<ActorRef<ReplyTo<u8>>>,
+    outcome: Option<Result<u8, AskError>>,
+}
+
+enum Req {
+    Go(ActorRef<ReplyTo<u8>>),
+    Done(Result<u8, AskError>),
+    Read(ReplyTo<Option<Result<u8, AskError>>>),
+}
+
+impl Actor for Requester {
+    type Msg = Req;
+    fn handle(&mut self, msg: Req, ctx: &mut Ctx<Self>) -> Flow {
+        match msg {
+            Req::Go(target) => {
+                ctx.request(&target, |r| r, Duration::from_secs(2), Req::Done);
+                self.target = Some(target);
+            }
+            Req::Done(outcome) => self.outcome = Some(outcome),
+            Req::Read(reply) => reply.reply(self.outcome),
+        }
+        Flow::Continue
+    }
+}
+
+/// Keeps every reply token it gets, answering none.
+struct Hoarder(Vec<ReplyTo<u8>>);
+
+impl Actor for Hoarder {
+    type Msg = ReplyTo<u8>;
+    fn handle(&mut self, reply: ReplyTo<u8>, _ctx: &mut Ctx<Self>) -> Flow {
+        self.0.push(reply);
+        Flow::Continue
+    }
+}
+
+#[test]
+fn request_times_out_on_the_virtual_clock() {
+    let rt = Runtime::deterministic(3);
+    let mute = rt.spawn(Hoarder(Vec::new()));
+    let req = rt.spawn(Requester {
+        target: None,
+        outcome: None,
+    });
+    req.tell(Req::Go(mute)).unwrap();
+    rt.run_until_idle();
+    assert_eq!(req.ask(Req::Read, WAIT).unwrap(), None);
+    rt.advance(Duration::from_secs(1));
+    assert_eq!(req.ask(Req::Read, WAIT).unwrap(), None);
+    rt.advance(Duration::from_secs(1));
+    assert_eq!(
+        req.ask(Req::Read, WAIT).unwrap(),
+        Some(Err(AskError::Timeout))
+    );
+}
+
+#[test]
+fn send_after_fires_and_cancel_stops_it() {
+    let rt = Runtime::deterministic(5);
+    let c = rt.spawn(counter());
+    c.send_after(Duration::from_millis(10), Msg::Bump);
+    let cancelled = c.send_after(Duration::from_millis(10), Msg::Bump);
+    cancelled.cancel();
+    rt.advance(Duration::from_millis(9));
+    assert_eq!(c.ask(Msg::Get, WAIT).unwrap(), 0);
+    rt.advance(Duration::from_millis(1));
+    assert_eq!(c.ask(Msg::Get, WAIT).unwrap(), 1);
+    assert_eq!(rt.stats().timers, 0);
+}
+
+#[test]
+fn send_after_on_real_time() {
+    let rt = Runtime::new();
+    let c = rt.spawn(counter());
+    let sent = Instant::now();
+    c.send_after(Duration::from_millis(30), Msg::Bump);
+    wait_until(|| c.status().messages == 1);
+    assert!(sent.elapsed() >= Duration::from_millis(30));
+}
+
+/// Expires after 100 ms without mail; reports each idle callback.
+struct Session {
+    idles: mpsc::Sender<()>,
+    expire: bool,
+}
+
+impl Actor for Session {
+    type Msg = ();
+    fn started(&mut self, ctx: &mut Ctx<Self>) {
+        ctx.set_idle_timeout(Some(Duration::from_millis(100)));
+    }
+    fn handle(&mut self, _msg: (), _ctx: &mut Ctx<Self>) -> Flow {
+        Flow::Hibernate
+    }
+    fn idle(&mut self, _ctx: &mut Ctx<Self>) -> Flow {
+        self.idles.send(()).unwrap();
+        if self.expire {
+            Flow::stop()
+        } else {
+            Flow::Continue
+        }
+    }
+}
+
+#[test]
+fn idle_timeout_resets_on_every_message() {
+    let rt = Runtime::deterministic(9);
+    let (idles_tx, idles) = mpsc::channel();
+    let s = rt.spawn(Session {
+        idles: idles_tx,
+        expire: true,
+    });
+    rt.run_until_idle();
+    rt.advance(Duration::from_millis(60));
+    s.tell(()).unwrap();
+    rt.run_until_idle();
+    rt.advance(Duration::from_millis(60));
+    assert!(idles.try_recv().is_err(), "the message reset the clock");
+    assert!(s.is_alive());
+    rt.advance(Duration::from_millis(60));
+    assert!(idles.try_recv().is_ok());
+    assert!(!s.is_alive(), "idle returned stop");
+}
+
+#[test]
+fn idle_fires_once_per_quiet_spell() {
+    let rt = Runtime::deterministic(11);
+    let (idles_tx, idles) = mpsc::channel();
+    let _s = rt.spawn(Session {
+        idles: idles_tx,
+        expire: false,
+    });
+    rt.run_until_idle();
+    for _ in 0..5 {
+        rt.advance(Duration::from_millis(100));
+    }
+    assert_eq!(idles.try_iter().count(), 1);
 }
 
 #[test]

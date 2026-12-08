@@ -16,6 +16,8 @@ use crate::ExitReason;
 /// actor's next turn.
 pub(crate) enum Signal {
     Stop(ExitReason),
+    /// An idle timer armed after the turn with this generation fired.
+    Idle(u64),
 }
 
 pub(crate) enum Push<M> {
@@ -84,6 +86,25 @@ impl<M> Mailbox<M> {
         }
         q.msgs.push_back(msg);
         Push::Accepted
+    }
+
+    /// Push past the capacity: for messages the actor arranged itself
+    /// (timers, `request` outcomes), whose number it already bounds.
+    pub(crate) fn push_force(&self, msg: M) -> Push<M> {
+        let mut q = self.lock();
+        if q.closed {
+            return Push::Closed(msg);
+        }
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        q.msgs.push_back(msg);
+        Push::Accepted
+    }
+
+    /// Give back the queue's spare capacity (hibernation).
+    pub(crate) fn shrink(&self) {
+        let mut q = self.lock();
+        q.msgs.shrink_to_fit();
+        q.signals.shrink_to_fit();
     }
 
     /// Queue a signal. False when the mailbox is already closed.
