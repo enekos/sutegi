@@ -564,6 +564,13 @@ impl<M: Send + 'static> ActorRef<M> {
         self.proc.force_tell(msg)
     }
 
+    /// Tell past the mailbox capacity — for control messages (a close, a
+    /// cancel) that must not be refused by a mailbox full of ordinary work.
+    /// The caller bounds how many it sends; only `Dead` can come back.
+    pub fn tell_control(&self, msg: M) -> Result<(), TellError<M>> {
+        self.proc.force_tell(msg)
+    }
+
     /// Stop the actor with [`ExitReason::Shutdown`] after its current
     /// message. Messages still queued are dropped (pending asks fail with
     /// [`AskError::NoReply`]). Never blocks.

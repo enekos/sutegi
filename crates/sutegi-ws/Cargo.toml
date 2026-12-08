@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+sutegi-actors = { version = "0.17.0", path = "../sutegi-actors" }
 sutegi-crypto = { version = "0.17.0", path = "../sutegi-crypto" }
 sutegi-http = { version = "0.17.0", path = "../sutegi-http" }
 sutegi-log = { path = "../sutegi-log", version = "0.17.0" }

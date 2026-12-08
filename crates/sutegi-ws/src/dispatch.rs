@@ -1,21 +1,40 @@
-//! Bounded, ordered callback execution away from reactor threads.
-use std::collections::{HashMap, VecDeque};
+//! Bounded, ordered callback execution away from reactor threads, on the
+//! actor runtime: each connection is a blocking actor whose mailbox is its
+//! event queue. The mailbox gives per-connection ordering and the
+//! per-connection bound; the blocking pool gives "one blocked callback holds
+//! one thread, never a reactor shard".
+use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::thread;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::{Conn, Handlers, Msg};
-use sutegi_http::{Lifecycle, Phase, Request};
+use sutegi_actors::{Actor, ActorRef, Config, Ctx, ExitReason, Flow, Opts, Runtime, TellError};
+use sutegi_http::Request;
 
-/// Limits for one endpoint's callback pool. Running callbacks must cooperate
-/// with cancellation (`Conn::is_closed`); Rust cannot forcibly stop a thread.
+const LANE_SHARDS: usize = 16;
+
+/// Connection id -> its actor, one shard of the lane table.
+type LaneShard = Mutex<HashMap<u64, ActorRef<Event>>>;
+
+/// Limits for one endpoint's callback dispatch. Running callbacks must
+/// cooperate with cancellation (`Conn::is_closed`); Rust cannot forcibly stop
+/// a thread.
 #[derive(Clone, Debug)]
 pub struct DispatchConfig {
+    /// Threads that may run callbacks at once (the blocking-pool cap of the
+    /// dedicated actor runtime; ignored when `runtime` is set).
     pub workers: usize,
     pub max_connections: usize,
+    /// Events queued behind the one running, per connection.
     pub max_pending_per_connection: usize,
     pub max_pending_bytes: usize,
+    /// Run connections on this actor runtime instead of a dedicated one, so
+    /// they show in its `/__actors` and share its blocking pool.
+    pub runtime: Option<Runtime>,
 }
+
 impl Default for DispatchConfig {
     fn default() -> Self {
         Self {
@@ -23,6 +42,7 @@ impl Default for DispatchConfig {
             max_connections: 1024,
             max_pending_per_connection: 32,
             max_pending_bytes: 8 << 20,
+            runtime: None,
         }
     }
 }
@@ -32,6 +52,7 @@ enum Event {
     Message(Msg),
     Close(u16),
 }
+
 impl Event {
     fn bytes(&self) -> usize {
         match self {
@@ -50,142 +71,182 @@ impl Event {
         }
     }
 }
-struct Lane {
-    conn: Conn,
-    queue: VecDeque<Event>,
-    scheduled: bool,
-    closed: bool,
-}
-#[derive(Default)]
-struct State {
-    lanes: HashMap<u64, Lane>,
-    ready: VecDeque<u64>,
-    bytes: usize,
-    stopping: bool,
-    /// The runtime this pool serves, learned from its first connection.
-    runtime: Option<Lifecycle>,
-    /// Worker threads still running.
-    workers: usize,
-}
 
-impl State {
-    /// Workers exit when the pool is dropped, or once the runtime has
-    /// stopped and every lane has seen its close (the runtime closes them
-    /// all) — `Handlers` usually outlive the runtime, so a pool drop alone
-    /// would leave them idling forever.
-    fn finished(&self) -> bool {
-        self.stopping
-            || (self.lanes.is_empty()
-                && self
-                    .runtime
-                    .as_ref()
-                    .is_some_and(|l| l.phase() == Phase::Stopped))
-    }
-}
+/// State the connection actors share with the pool. Each connection holds
+/// it, so the runtime outlives the handlers until the last queued close
+/// callback has run.
 struct Shared {
-    state: Mutex<State>,
-    wake: Condvar,
+    rt: Runtime,
     handlers: Handlers,
     config: DispatchConfig,
+    lanes: Box<[LaneShard]>,
+    connections: AtomicUsize,
+    bytes: AtomicUsize,
+    stopping: AtomicBool,
 }
-struct Pool(Arc<Shared>);
+
+impl Shared {
+    /// Poison policy: recover; every critical section is one map operation.
+    fn lanes(&self, id: u64) -> MutexGuard<'_, HashMap<u64, ActorRef<Event>>> {
+        self.lanes[(id as usize) % LANE_SHARDS]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reserve `size` bytes of the shared budget, or refuse.
+    fn reserve(&self, size: usize) -> bool {
+        self.bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |b| {
+                (size <= self.config.max_pending_bytes.saturating_sub(b)).then_some(b + size)
+            })
+            .is_ok()
+    }
+
+    fn release(&self, size: usize) {
+        self.bytes.fetch_sub(size, Ordering::AcqRel);
+    }
+}
+
+/// One connection: runs its callbacks in order, one at a time.
+struct Lane {
+    conn: Conn,
+    shared: Arc<Shared>,
+}
+
+impl Actor for Lane {
+    type Msg = Event;
+
+    fn handle(&mut self, event: Event, _ctx: &mut Ctx<Self>) -> Flow {
+        let size = event.bytes();
+        let closing = matches!(event, Event::Close(_));
+        let handlers = &self.shared.handlers;
+        let conn = &self.conn;
+        let ran = catch_unwind(AssertUnwindSafe(|| match event {
+            Event::Open(req) => {
+                if let Some(f) = &handlers.on_open {
+                    f(conn, &req);
+                }
+            }
+            // Work queued behind a close is cancelled, not run.
+            Event::Message(msg) => {
+                if !conn.is_closed()
+                    && let Some(f) = &handlers.on_message
+                {
+                    f(conn, msg);
+                }
+            }
+            Event::Close(code) => {
+                if let Some(f) = &handlers.on_close {
+                    f(conn, code);
+                }
+            }
+        }));
+        self.shared.release(size);
+        if ran.is_err() {
+            self.conn.close(1011, "handler panicked");
+        }
+        if closing {
+            Flow::stop()
+        } else {
+            Flow::Continue
+        }
+    }
+
+    fn stopped(&mut self, reason: &ExitReason, _ctx: &mut Ctx<Self>) {
+        if *reason != ExitReason::Normal {
+            // Stopped from outside (runtime shutdown): no close callback ran.
+            self.conn.close(1001, "handler runtime stopped");
+        }
+        self.shared.lanes(self.conn.id()).remove(&self.conn.id());
+        self.shared.connections.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// What the wrapped callbacks hold. The transport keeps the callbacks while
+/// any connection is open, so by the time this drops every close has been
+/// queued; the connections finish on their own and the last one out drops
+/// a dedicated runtime.
+struct Pool {
+    shared: Arc<Shared>,
+}
+
 impl Drop for Pool {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap();
-        state.stopping = true;
-        for lane in state.lanes.values() {
-            lane.conn.close(1001, "handler pool stopped");
-        }
-        self.0.wake.notify_all();
+        self.shared.stopping.store(true, Ordering::Release);
     }
 }
 
 impl Pool {
-    /// Wake idle workers on every phase change of the runtime owning
-    /// `conn`, so they re-check [`State::finished`]. The hook holds the pool
-    /// weakly: the lifecycle never keeps a dropped pool alive.
-    fn bind_lifecycle(&self, conn: &Conn) -> Lifecycle {
-        let weak: Weak<Shared> = Arc::downgrade(&self.0);
-        conn.lifecycle().on_change(move || {
-            if let Some(shared) = weak.upgrade() {
-                // Taking the lock orders this wake after any worker's
-                // check-then-wait, so it cannot be lost.
-                let _state = shared.state.lock().unwrap();
-                shared.wake.notify_all();
-            }
-        });
-        conn.lifecycle().clone()
-    }
-
     fn enqueue(&self, conn: &Conn, event: Event) {
-        let mut state = self.0.state.lock().unwrap();
+        let shared = &self.shared;
         let id = conn.id();
-        if state.stopping {
+        if shared.stopping.load(Ordering::Acquire) {
             conn.close(1013, "handler pool stopped");
             return;
         }
-        if state.runtime.is_none() {
-            state.runtime = Some(self.bind_lifecycle(conn));
-        }
         let size = event.bytes();
-        if matches!(event, Event::Open(_)) {
-            if state.lanes.len() >= self.0.config.max_connections
-                || size > self.0.config.max_pending_bytes.saturating_sub(state.bytes)
-            {
-                conn.close(1013, "handler capacity reached");
-                return;
-            }
-            state.lanes.insert(
-                id,
-                Lane {
-                    conn: conn.clone(),
-                    queue: VecDeque::new(),
-                    scheduled: false,
-                    closed: false,
-                },
-            );
-        }
-        let Some(lane) = state.lanes.get(&id) else {
-            return;
-        };
-        if lane.closed {
-            return;
-        }
-        if matches!(event, Event::Message(_))
-            && (lane.queue.len() >= self.0.config.max_pending_per_connection
-                || size > self.0.config.max_pending_bytes.saturating_sub(state.bytes))
-        {
-            conn.close(1013, "handler queue full");
-            return;
-        }
-        let lane = state.lanes.get_mut(&id).unwrap();
-        let mut removed = 0;
-        if matches!(event, Event::Close(_)) {
-            lane.closed = true;
-            // Preserve open/close ordering, cancel work which has not started.
-            lane.queue.retain(|e| {
-                if matches!(e, Event::Message(_)) {
-                    removed += e.bytes();
-                    false
-                } else {
-                    true
+        match event {
+            Event::Open(_) => {
+                let admitted = shared
+                    .connections
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                        (n < shared.config.max_connections).then_some(n + 1)
+                    })
+                    .is_ok();
+                if !admitted {
+                    conn.close(1013, "handler capacity reached");
+                    return;
                 }
-            });
+                if !shared.reserve(size) {
+                    shared.connections.fetch_sub(1, Ordering::AcqRel);
+                    conn.close(1013, "handler capacity reached");
+                    return;
+                }
+                let lane = shared.rt.spawn_opts(
+                    Lane {
+                        conn: conn.clone(),
+                        shared: Arc::clone(shared),
+                    },
+                    Opts::new()
+                        .name("ws-conn")
+                        .blocking()
+                        .mailbox(shared.config.max_pending_per_connection + 1),
+                );
+                shared.lanes(id).insert(id, lane.clone());
+                // A fresh mailbox has room for its first event.
+                let _queued = lane.tell(event);
+            }
+            Event::Message(_) => {
+                let Some(lane) = shared.lanes(id).get(&id).cloned() else {
+                    return;
+                };
+                if !shared.reserve(size) {
+                    conn.close(1013, "handler queue full");
+                    return;
+                }
+                if let Err(err) = lane.tell(event) {
+                    shared.release(size);
+                    if matches!(err, TellError::Full(_)) {
+                        conn.close(1013, "handler queue full");
+                    }
+                }
+            }
+            Event::Close(_) => {
+                let Some(lane) = shared.lanes(id).get(&id).cloned() else {
+                    return;
+                };
+                // A close must get through a full queue; it is one per lane.
+                let _dead = lane.tell_control(event);
+            }
         }
-        lane.queue.push_back(event);
-        if !lane.scheduled {
-            lane.scheduled = true;
-            state.ready.push_back(id);
-        }
-        state.bytes = state.bytes - removed + size;
-        self.0.wake.notify_one();
     }
 }
 
 impl Handlers {
-    /// Wrap callbacks in a bounded pool. Call after setting callbacks. Handshake
-    /// authorization stays in the HTTP worker. Connections retain event order;
-    /// one blocked connection consumes one worker, never a reactor shard.
+    /// Wrap callbacks so they run on actors, away from the reactor. Call
+    /// after setting callbacks. Handshake authorization stays in the HTTP
+    /// worker. Connections retain event order; one blocked connection holds
+    /// one blocking-pool thread, never a reactor shard.
     pub fn dispatched(self, config: DispatchConfig) -> io::Result<Self> {
         if config.workers == 0
             || config.max_connections == 0
@@ -197,25 +258,29 @@ impl Handlers {
                 "dispatch limits must be positive",
             ));
         }
+        let rt = match &config.runtime {
+            Some(rt) => rt.clone(),
+            None => Runtime::with_config(
+                Config::new()
+                    .workers(1)
+                    .watchdog(None)
+                    .blocking_threads(config.workers)
+                    .name("sutegi-ws-handler"),
+            ),
+        };
         let mut wrapped = self.clone();
         let shared = Arc::new(Shared {
-            state: Mutex::new(State::default()),
-            wake: Condvar::new(),
+            rt,
             handlers: self,
             config,
+            lanes: (0..LANE_SHARDS)
+                .map(|_| Mutex::new(HashMap::new()))
+                .collect(),
+            connections: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+            stopping: AtomicBool::new(false),
         });
-        let pool = Arc::new(Pool(Arc::clone(&shared)));
-        for n in 0..shared.config.workers {
-            let worker_shared = Arc::clone(&shared);
-            shared.state.lock().unwrap().workers += 1;
-            let spawned = thread::Builder::new()
-                .name(format!("sutegi-ws-handler-{n}"))
-                .spawn(move || worker(worker_shared));
-            if let Err(e) = spawned {
-                shared.state.lock().unwrap().workers -= 1;
-                return Err(e);
-            }
-        }
+        let pool = Arc::new(Pool { shared });
         let open = Arc::clone(&pool);
         wrapped.on_open = Some(Arc::new(move |c, r| {
             open.enqueue(c, Event::Open(r.clone()))
@@ -227,69 +292,6 @@ impl Handlers {
     }
 }
 
-fn worker(shared: Arc<Shared>) {
-    serve(&shared);
-    shared.state.lock().unwrap().workers -= 1;
-}
-
-fn serve(shared: &Shared) {
-    loop {
-        let (id, conn, event) = {
-            let mut state = shared.state.lock().unwrap();
-            while state.ready.is_empty() {
-                if state.finished() {
-                    return;
-                }
-                state = shared.wake.wait(state).unwrap();
-            }
-            let id = state.ready.pop_front().unwrap();
-            let lane = state.lanes.get_mut(&id).unwrap();
-            let event = lane.queue.pop_front().unwrap();
-            let conn = lane.conn.clone();
-            state.bytes -= event.bytes();
-            (id, conn, event)
-        };
-        let closing = matches!(event, Event::Close(_));
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match event {
-            Event::Open(req) => {
-                if let Some(f) = &shared.handlers.on_open {
-                    f(&conn, &req);
-                }
-            }
-            Event::Message(msg) => {
-                if !conn.is_closed()
-                    && let Some(f) = &shared.handlers.on_message
-                {
-                    f(&conn, msg);
-                }
-            }
-            Event::Close(code) => {
-                if let Some(f) = &shared.handlers.on_close {
-                    f(&conn, code);
-                }
-            }
-        }));
-        if result.is_err() {
-            conn.close(1011, "handler panicked");
-        }
-        let mut state = shared.state.lock().unwrap();
-        if closing {
-            state.lanes.remove(&id);
-            if state.finished() {
-                shared.wake.notify_all();
-            }
-        } else {
-            let lane = state.lanes.get_mut(&id).unwrap();
-            if lane.queue.is_empty() {
-                lane.scheduled = false;
-            } else {
-                state.ready.push_back(id);
-                shared.wake.notify_one();
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,34 +300,14 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn workers_exit_when_their_runtime_stops() {
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State::default()),
-            wake: Condvar::new(),
-            handlers: Handlers::default(),
-            config: DispatchConfig {
-                workers: 2,
+    fn connections_leave_when_their_runtime_stops() {
+        let actors = Runtime::with_config(Config::new().workers(1));
+        let handlers = Handlers::default()
+            .dispatched(DispatchConfig {
+                runtime: Some(actors.clone()),
                 ..DispatchConfig::default()
-            },
-        });
-        let pool = Arc::new(Pool(Arc::clone(&shared)));
-        for _ in 0..2 {
-            let worker_shared = Arc::clone(&shared);
-            shared.state.lock().unwrap().workers += 1;
-            thread::spawn(move || worker(worker_shared));
-        }
-        let wrapped = Handlers {
-            on_open: Some(Arc::new({
-                let pool = Arc::clone(&pool);
-                move |c: &Conn, r: &Request| pool.enqueue(c, Event::Open(r.clone()))
-            })),
-            on_close: Some(Arc::new({
-                let pool = Arc::clone(&pool);
-                move |c: &Conn, code| pool.enqueue(c, Event::Close(code))
-            })),
-            ..Handlers::default()
-        };
-
+            })
+            .unwrap();
         let rt = WsRuntime::start(WsConfig {
             shards: 1,
             raise_nofile: false,
@@ -344,21 +326,22 @@ mod tests {
             body: Vec::new(),
             peer: None,
         };
-        rt.adopt(server, Vec::new(), Arc::new(wrapped), req)
+        rt.adopt(server, Vec::new(), Arc::new(handlers), req)
             .unwrap();
-        let wait = |what: &str, cond: &dyn Fn(&State) -> bool| {
+        let wait = |what: &str, cond: &dyn Fn() -> bool| {
             let deadline = Instant::now() + Duration::from_secs(5);
-            while !cond(&shared.state.lock().unwrap()) {
+            while !cond() {
                 assert!(Instant::now() < deadline, "timed out: {what}");
-                thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(5));
             }
         };
-        wait("open dispatched", &|s| s.lanes.len() == 1);
-
+        wait("connection actor", &|| {
+            actors
+                .snapshot()
+                .iter()
+                .any(|a| a.name.as_deref() == Some("ws-conn") && a.blocking)
+        });
         rt.shutdown();
-        // The pool (and the handlers holding it) are still alive.
-        wait("workers exit", &|s| s.workers == 0);
-        assert!(shared.state.lock().unwrap().lanes.is_empty());
-        drop(pool);
+        wait("connection actor exits", &|| actors.stats().actors == 0);
     }
 }
