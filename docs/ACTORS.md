@@ -352,6 +352,28 @@ of `tell`s from a plain thread pays for a locked mailbox and for the actor
 moving between workers as it drains and idles. Messages between actors are
 where the runtime pays off.
 
+## Tables and process groups
+
+```rust
+// ETS-style: the owning actor writes, everyone else reads directly.
+let sessions: Table<SessionId, Session> = ctx.table();   // dies with this actor
+let reader = sessions.reader();                          // hand this out
+reader.get(&id);                                         // no mailbox round trip
+
+// pg-style groups: typed, members leave when they exit.
+rt.join("room:42", &member)?;
+rt.broadcast("room:42", &RoomMsg::Joined(user));         // count that accepted
+rt.members::<RoomMsg>("room:42");
+```
+
+- **`Table<K, V>`** is a sharded `RwLock<HashMap>` keyed with SipHash. One
+  made by `ctx.table()` is emptied and closed when its actor exits, like an
+  ETS table and its owner; `Table::new()` makes an unowned one.
+  `TableReader` is the read-only handle (ETS `protected`). Use one when an
+  actor's mailbox becomes a read bottleneck.
+- **Groups** are per runtime and typed like names (`RegisterError::WrongType`
+  on a mismatch). Cross-pod fan-out stays the pubsub `Broker`'s job.
+
 ## WebSocket callbacks
 
 `Ws::dispatch` / `Channels::dispatch` run each connection as a blocking
