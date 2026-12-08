@@ -1,0 +1,20 @@
+[package]
+name = "actors-load-example"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Actor runtime load harness: spawn rate, idle memory, ping-pong, ring, fan-in, ask and skynet."
+publish = false
+
+[[bin]]
+name = "actors-load"
+path = "src/main.rs"
+
+[dependencies]
+sutegi-actors = { path = "../../crates/sutegi-actors" }
+
+[lints]
+workspace = true
