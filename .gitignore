@@ -2,7 +2,9 @@
 # Cargo build output anywhere in the tree (e.g. the excluded benches/ workspace)
 target/
 **/*.rs.bk
-Cargo.lock
+.env
+.env.*
+!.env.example
 .DS_Store
 
 # Docs site build output (docs/, Jekyll)

@@ -32,7 +32,7 @@ trap cleanup EXIT INT TERM
 cd "$ROOT"
 
 for project in "$@"; do
-	out=$(cargo run -q -p sutegi-cli -- pgext build "$project" --pg-config "$PG_CONFIG")
+	out=$(cargo run --locked -q -p sutegi-cli -- pgext build "$project" --pg-config "$PG_CONFIG")
 	echo "$out"
 	work=${out##* in }
 	$SUDO make -s -C "$work" with_llvm=no install
