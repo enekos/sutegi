@@ -19,6 +19,7 @@
 #
 # Env knobs:
 #   APP        which example to build/run: todo | hello | hexagonal | kv   (default: todo)
+#   BUILD_USER non-root build account (default: the user invoking sudo)
 #   DOMAIN     nginx server_name (default: _  — matches any host)
 #   PORT       localhost port the app binds to, nginx upstream (default: 8080)
 #   WORKERS    thread-per-connection worker count (default: 8)
@@ -64,26 +65,44 @@ case "$APP" in
   todo|hello|hexagonal|kv) ;;
   *) die "unknown APP='$APP' (want: todo | hello | hexagonal | kv)." ;;
 esac
-BUILT_BIN="$REPO_ROOT/target/release/${APP}"
+
+# Cargo build scripts and procedural macros run with the builder's privileges.
+# Select the account before changing the host. A root login has no sudo user.
+BUILD_USER="${BUILD_USER:-${SUDO_USER:-}}"
+[[ -n "$BUILD_USER" ]] || die "use sudo from a non-root account or set BUILD_USER"
+BUILD_UID=$(id -u -- "$BUILD_USER") || die "unknown BUILD_USER"
+[[ "$BUILD_UID" != 0 ]] || die "BUILD_USER must be unprivileged"
+BUILD_HOME=$(getent passwd "$BUILD_UID" | cut -d: -f6)
+[[ -n "$BUILD_HOME" && "$BUILD_HOME" != / ]] || die "BUILD_USER needs a home directory"
+
+as_builder() {
+  runuser -u "$BUILD_USER" -- env -i HOME="$BUILD_HOME" USER="$BUILD_USER" \
+    PATH="$BUILD_HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin" "$@"
+}
+as_builder test -r "$REPO_ROOT/Cargo.lock" || die "BUILD_USER needs access to the checkout"
+# Older runs built as root, so their target directory can be unwritable.
+# Keep the new artifacts with the selected builder, without chowning the tree.
+BUILD_DIR="$BUILD_HOME/.cache/sutegi/target"
+BUILT_BIN="$BUILD_DIR/release/$APP"
 
 # --- 1. system packages -----------------------------------------------------
 log "installing system packages (nginx, build toolchain)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq nginx build-essential curl ca-certificates pkg-config
+apt-get install -y -qq nginx build-essential curl ca-certificates pkg-config libclang-dev
 
-# Rust: use the invoking user's rustup if present, else install system-wide.
-if ! command -v cargo >/dev/null 2>&1; then
-  log "installing Rust toolchain (rustup)"
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-  # shellcheck disable=SC1091
-  source "$HOME/.cargo/env"
+# --- 2. unprivileged toolchain and build -------------------------------------
+log "building ${APP}-example as $BUILD_USER (release)"
+as_builder bash -seuo pipefail -- "$REPO_ROOT" "$APP" "$BUILD_DIR" <<'BUILD'
+[[ $EUID -ne 0 ]] || exit 1
+cd "$1"
+if ! command -v rustup >/dev/null 2>&1; then
+  curl --proto '=https' --tlsv1.2 -fsS https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
 fi
-
-# --- 2. build the release binary --------------------------------------------
-log "building ${APP}-example (release)"
-( cd "$REPO_ROOT" && cargo build --release -p "${APP}-example" )
-[[ -f "$BUILT_BIN" ]] || die "build produced no binary at $BUILT_BIN."
+rustup toolchain install
+cargo build --locked --release --target-dir "$3" -p "${2}-example"
+BUILD
+[[ -f "$BUILT_BIN" && ! -L "$BUILT_BIN" ]] || die "expected a regular binary at $BUILT_BIN"
 
 # --- 3. service user + dirs -------------------------------------------------
 if ! id -u "$RUN_USER" >/dev/null 2>&1; then
@@ -101,6 +120,7 @@ install -m 0755 "$BUILT_BIN" "$INSTALL_BIN"
 # Bind to loopback only — nginx is the sole public entrypoint.
 if [[ ! -f "$ENV_FILE" ]]; then
   log "writing $ENV_FILE"
+  install -m 0640 -o root -g "$RUN_USER" /dev/null "$ENV_FILE"
   cat > "$ENV_FILE" <<EOF
 HOST=127.0.0.1
 PORT=${PORT}
@@ -110,8 +130,6 @@ OPS_TOKEN=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
 # For the sqlite-backed examples you can point at a persistent file, e.g.:
 # DATABASE_PATH=${DATA_DIR}/app.db
 EOF
-  chmod 0640 "$ENV_FILE"
-  chown root:"$RUN_USER" "$ENV_FILE"
 else
   log "$ENV_FILE exists — leaving it untouched"
 fi

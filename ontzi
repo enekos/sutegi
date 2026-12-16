@@ -9,7 +9,7 @@
 #   ./ontzi ps            list containers
 #   ./ontzi curl <path>   curl the load balancer (e.g. ./ontzi curl /api/todos)
 #   ./ontzi shell         shell into a fresh builder image (distroless runtime has none)
-#   ./ontzi k8s [apply|delete]   apply/delete the Kubernetes manifests
+#   ./ontzi k8s [render|apply|delete]   render/apply a digest-pinned SUTEGI_IMAGE, or delete
 #
 # Env: APP=todo|hello (which example to run), DATABASE_PATH=:memory:|/data/app.db
 set -euo pipefail
@@ -36,10 +36,29 @@ case "$cmd" in
   logs)    "${DC[@]}" logs -f "${1:-}" ;;
   ps)      "${DC[@]}" ps ;;
   curl)    curl -sN "http://localhost:8080${1:-/}"; echo ;;
-  shell)   docker run --rm -it -v "$PWD":/src -w /src rust:1-bookworm bash ;;
+  shell)
+    builder=$(awk '/^FROM .* AS builder$/ {print $2}' deploy/Dockerfile)
+    docker run --rm -it -v "$PWD":/src -w /src "$builder" bash
+    ;;
   k8s)
     action="${1:-apply}"
-    kubectl "$action" -f deploy/k8s/
+    manifest=deploy/k8s/deployment.yaml
+    case "$action" in
+      render|apply)
+        if [[ ! ${SUTEGI_IMAGE:-} =~ ^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$ ]]; then
+          echo "Set SUTEGI_IMAGE to a repository with its sha256 digest (registry/repo@sha256:…)." >&2
+          exit 1
+        fi
+        rendered=$(sed "s|\${SUTEGI_IMAGE}|$SUTEGI_IMAGE|g" "$manifest")
+        if [[ "$action" == render ]]; then
+          printf '%s\n' "$rendered"
+        else
+          kubectl apply -f - <<<"$rendered"
+        fi
+        ;;
+      delete) kubectl delete -f "$manifest" ;;
+      *) echo "Usage: ./ontzi k8s [render|apply|delete]" >&2; exit 1 ;;
+    esac
     ;;
   help|*)
     awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"

@@ -221,12 +221,14 @@ pass straight through).
 ./ontzi curl /api/todos
 ./ontzi logs
 ./ontzi down
-./ontzi k8s apply       # or apply the Kubernetes manifests (deploy/k8s/)
+# Set SUTEGI_IMAGE to the full repository@sha256:digest from your registry.
+./ontzi k8s render      # inspect the manifest offline
+./ontzi k8s apply
 ```
 
 `deploy/k8s/deployment.yaml` shows the production shape: 3 replicas, liveness/
-readiness probes on the built-ins, `terminationGracePeriodSeconds` + a `preStop`
-hook for clean draining, Prometheus scrape annotations, and small resource asks
+readiness probes on the built-ins, a 30-second drain window,
+Prometheus scrape annotations, and small resource asks
 (the binary is tiny, so `requests: 32Mi`).
 
 ## Architecture: building clean apps (hexagonal)

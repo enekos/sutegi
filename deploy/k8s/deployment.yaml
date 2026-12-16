@@ -30,6 +30,7 @@ spec:
     spec:
       # Allow in-flight requests to drain before SIGKILL.
       terminationGracePeriodSeconds: 30
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -37,7 +38,8 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: app
-          image: sutegi-todo:latest
+          # Render with SUTEGI_IMAGE=registry/repo@sha256:… ./ontzi k8s render
+          image: "${SUTEGI_IMAGE}"
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8080
