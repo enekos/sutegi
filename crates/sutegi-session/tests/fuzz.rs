@@ -1,4 +1,4 @@
-//! Adversarial coverage for signed-cookie tokens.
+//! Adversarial coverage for signed, purpose-bound tokens.
 //!
 //! `token`/`verify_token` are the HMAC sign/verify pair behind purpose-bound,
 //! expiring tokens. Verification runs on fully attacker-controlled input,

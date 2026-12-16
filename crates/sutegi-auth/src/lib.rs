@@ -3,7 +3,7 @@
 //! sutegi's own seams:
 //!
 //! - [`password`] — PBKDF2-HMAC-SHA256 hashing as PHC strings (OWASP work
-//!   factor, per-password salts, constant-time verify, rehash detection).
+//!   factor, per-password salts, rehash detection).
 //! - [`Users`] — the user store over any ORM `Backend`: SQLite single-node or
 //!   Postgres multi-pod, same calls. Hashes never leave the store.
 //! - [`Auth`] — encrypted-cookie login sessions (via `sutegi-session`) with
@@ -41,26 +41,35 @@
 //! Logins transparently **re-hash upgraded work factors** without touching
 //! the generation.
 //!
-//! ```ignore
-//! let db = Db::open("app.db")?;
-//! let auth = Arc::new(
-//!     Auth::new(
-//!         Users::new(db.clone()),
-//!         Sessions::new(config.require("SESSION_SECRET")?.as_bytes()),
-//!     )
-//!     .tokens(Tokens::new(db.clone())),
-//! );
-//! auth.users.migrate()?;
+//! ```rust
+//! use sutegi_auth::{Auth, Tokens, Users};
+//! use sutegi_orm::db::Db;
+//! use sutegi_session::Sessions;
+//! use sutegi_web::{Request, Response};
 //!
-//! App::new("app")
-//!     .post("/login", "Log in.", move |c| {
-//!         let (email, pw) = …;
-//!         match auth.users.authenticate(&email, &pw)? {
-//!             Some(user) => Ok(auth.login(c.req, &user, json(200, &user.to_json()))?),
-//!             None => Err(Error::unauthorized("bad credentials")),
-//!         }
-//!     })
-//!     .group("/admin", vec![mw(require_role(auth.clone(), "admin"))], |g| …)
+//! fn setup(db: Db, secret: &[u8]) -> Result<Auth<Db>, String> {
+//!     let users = Users::new(db.clone());
+//!     users.migrate()?;
+//!     let tokens = Tokens::new(db);
+//!     tokens.migrate()?;
+//!     Ok(Auth::new(users, Sessions::new(secret)).tokens(tokens))
+//! }
+//!
+//! // Call this after applying the login throttle.
+//! fn login(auth: &Auth<Db>, req: &Request, email: &str, password: &str)
+//!     -> Result<Response, String>
+//! {
+//!     match auth.users.authenticate(email, password)? {
+//!         Some(user) => auth.login(req, &user, Response::new(200)),
+//!         None => Ok(Response::new(401)),
+//!     }
+//! }
+//!
+//! # fn main() -> Result<(), String> {
+//! # let auth = setup(Db::memory()?, &sutegi_crypto::random_bytes(32)?)?;
+//! # assert!(auth.tokens.is_some());
+//! # Ok(())
+//! # }
 //! ```
 
 pub mod links;

@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "sutegi auth demo: register/login/logout with signed-cookie sessions, an admin group, and API tokens guarding an agent-facing group."
+description = "sutegi auth demo: register/login/logout with encrypted cookie sessions, an admin group, and API tokens guarding an agent-facing group."
 publish = false
 
 [[bin]]

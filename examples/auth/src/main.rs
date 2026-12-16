@@ -1,4 +1,4 @@
-//! The sutegi user system, end to end: registration, signed-cookie login with
+//! The sutegi user system, end to end: registration, encrypted cookie login with
 //! server-side expiry, remember-me revival, login throttling, role-gated
 //! admin routes, and API tokens for agents.
 //!

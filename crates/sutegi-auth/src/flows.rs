@@ -17,13 +17,21 @@
 //!   SMTP latency itself still differs — for strict timing parity, call it
 //!   from a background job rather than inline in the request.
 //!
-//! ```ignore
-//! let secret = config.require("LINK_SECRET")?; // >= 32 random bytes
-//! let mail = AuthMail::new(mailer, secret.as_bytes(), "https://app.example.com", "MyApp");
-//! mail.send_verification(&user)?;                       // on register
-//! mail.confirm_email(&auth.users, &token)?;             // GET /verify-email
-//! mail.send_password_reset(&auth.users, &email)?;       // POST /forgot-password
-//! mail.reset_password(&auth, &token, &new_pw)?;         // POST /reset-password
+//! ```rust
+//! use sutegi_auth::{Auth, AuthMail, User};
+//! use sutegi_orm::Backend;
+//!
+//! fn request_reset<B: Backend>(mail: &AuthMail, auth: &Auth<B>, email: &str)
+//!     -> Result<(), String>
+//! {
+//!     mail.send_password_reset(&auth.users, email)
+//! }
+//!
+//! fn apply_reset<B: Backend>(mail: &AuthMail, auth: &Auth<B>, token: &str, password: &str)
+//!     -> Result<Option<User>, String>
+//! {
+//!     mail.reset_password(auth, token, password)
+//! }
 //! ```
 
 use crate::Auth;

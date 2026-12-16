@@ -1,36 +1,53 @@
 # Crypto primitives
 
-`sutegi::crypto` is always compiled — it is what the sessions, auth, SigV4 signing, SCRAM handshake and WebSocket handshake are built from — and it is directly usable.
+`sutegi::crypto` is part of the core. It supplies hashing, HMAC, PBKDF2, HKDF,
+authenticated encryption, OS randomness and encoding helpers.
 
 ```rust
 use sutegi::crypto;
 
-// Hashing & MACs — the primitives the rest of the framework is built on.
-let digest = crypto::sha256(b"payload");
-let mut h = crypto::Sha256::new();                   // incremental: constant memory
-h.update(&chunk); let digest = h.finalize();          // S3 bodies never live twice
-let mac = crypto::hmac_sha256(secret, message);
-let dk  = crypto::pbkdf2_hmac_sha256(pw, &salt, 600_000);
+fn main() -> Result<(), String> {
+    // This example uses a temporary key. Keep a persistent master key in a secret store.
+    let master = crypto::random_bytes(32)?;
+    let key: [u8; 32] = crypto::hkdf_sha256(&master, b"", b"example:enc", 32)
+        .try_into().expect("requested 32 bytes");
+    let sealed = crypto::seal(&key, b"secret")?;
+    assert_eq!(crypto::open(&key, &sealed).as_deref(), Some(&b"secret"[..]));
 
-// Per-purpose subkeys, so a signing key and an encryption key never alias:
-let enc_key = crypto::hkdf_sha256(master, b"", b"session-enc", 32);
-
-// Two-way encryption: ChaCha20-Poly1305 (RFC 8439). seal() prepends a fresh
-// random nonce (nonce || ct || tag, +28 bytes), so nonce reuse is impossible
-// by construction. ChaCha over AES deliberately: add-rotate-xor is
-// constant-time in plain software, where AES table lookups leak via cache.
-let sealed = crypto::seal(&key, b"secret")?;
-let plain  = crypto::open(&key, &sealed);            // Option<Vec<u8>>
-
-// Utilities: constant_time_eq (piped through black_box), random_bytes (OS
-// entropy), hex/from_hex, base64_encode/decode, now_secs/now_millis.
-// Known-answer tested against the RFC vectors, with deterministic fuzz
-// coverage for round-trip, bit-flip, AAD-mismatch and truncation.
+    let mac_key = crypto::hkdf_sha256(&master, b"", b"example:mac", 32);
+    let mac = crypto::hmac_sha256(&mac_key, b"message");
+    assert_eq!(mac.len(), 32);
+    Ok(())
+}
 ```
 
-The choices are deliberate: ChaCha20-Poly1305 over AES because add-rotate-xor is constant-time in plain software where AES table lookups leak through cache timing; a fresh random nonce prepended by `seal` so nonce reuse is impossible by construction; HKDF so a signing key and an encryption key derived from one master secret never alias; and `constant_time_eq` piped through `black_box` so the optimizer cannot rewrite it into an early exit. The raw stream cipher and one-shot Poly1305 stay private, because those are the pieces that are dangerous to hold directly.
+## Choosing a nonce policy
 
-> [!WARNING]
-> **Read the posture page first**
->
-> This is hand-rolled cryptography, known-answer tested and fuzzed but [not independently audited](honesty.md). Use it inside a trusted boundary; do not make it the only thing between hostile traffic and your secrets.
+ChaCha20-Poly1305 requires a unique nonce for every encryption under one key
+([RFC 8439, sections 2.8 and 4](https://www.rfc-editor.org/rfc/rfc8439#section-4)).
+`seal` samples 96 bits from the OS and returns the nonce, ciphertext and 16-byte
+tag in that order. It returns an error if the OS cannot provide randomness.
+`open` authenticates the ciphertext before decryption.
+
+Random sampling does not enforce the RFC uniqueness requirement. For *n* independent uniform draws the probability
+of any collision is at most `n(n − 1) / 2^97`. Count all writers that share
+a key, including replicas and previous process lifetimes. Choose a per-key
+usage limit and rotate before reaching it. The library has no shared counter
+or automatic key rotation.
+
+For deterministic uniqueness, use `chacha20_poly1305_seal` with an explicit
+nonce and a durable allocator. Allocate disjoint ranges to writers and
+rotate the key if a restore could roll the allocator back. Use separate
+HKDF labels for separate purposes.
+
+## Timing assurance
+
+`constant_time_eq` checks the public lengths first and accumulates the XOR
+differences over equal-length slices. The final `black_box` is a best-effort
+hint. [Rust provides no cryptographic timing guarantee](https://doc.rust-lang.org/std/hint/fn.black_box.html).
+Review optimized code and measure each supported release target when changing
+the compiler, build flags or comparison code. Functional tests and RFC
+vectors verify outputs only.
+
+See [production readiness](honesty.md) for the scope of testing and the
+outstanding independent review.
