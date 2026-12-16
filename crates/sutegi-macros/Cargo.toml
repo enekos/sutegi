@@ -15,7 +15,7 @@ proc-macro = true
 # the compiler and are NOT linked into your application binary, so sutegi's
 # zero-runtime-dependency / tiny-binary guarantee is preserved.
 [dependencies]
-syn = { version = "2", features = ["full"] }
+syn = { version = "3", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
 
