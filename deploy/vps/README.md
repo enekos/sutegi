@@ -13,9 +13,15 @@ sudo APP=hello DOMAIN=api.example.com TLS=1 ./deploy/vps/provision.sh
 Knobs (env): `APP` (todo|hello|hexagonal|kv) · `DOMAIN` · `PORT` · `WORKERS` ·
 `TLS=1` (Let's Encrypt via certbot) · `SERVICE` (unit name).
 
+Run from a checkout owned by your regular user. The script runs rustup and
+the locked Cargo build as that user, with a clean environment. A direct root
+login must supply `BUILD_USER` with a non-root account that can read the checkout
+and write its own home directory. Only use a trusted checkout and builder for
+a system installation. Move checkouts out of `/root` before provisioning.
+
 What it sets up:
 
-- builds `target/release/<app>`, installs it to `/usr/local/bin/sutegi`
+- builds `~/.cache/sutegi/target/release/<app>` as the builder, then installs it to `/usr/local/bin/sutegi`
 - system user `sutegi`, data dir `/var/lib/sutegi`, env at `/etc/sutegi/sutegi.env`
 - systemd unit `sutegi.service` — SIGTERM drain (`run_graceful`), restart-on-crash, sandboxed
 - nginx site proxying `:80 → 127.0.0.1:$PORT`, **`proxy_buffering off`** so SSE /

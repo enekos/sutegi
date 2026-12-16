@@ -19,6 +19,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ETS-style `Table` / `TableReader` (a sharded map an actor owns via `Ctx::table`, emptied when it exits, read directly by others) and pg-style process groups: `Runtime::join`, `leave`, `members`, `broadcast`, left automatically on exit.
 - `examples/actors-load` measures spawn rate, idle memory, ping-pong, ring, fan-in, `ask` and skynet.
 
+### Security
+
+- **Deployment change** — `ontzi k8s apply` now requires a digest-pinned
+  `SUTEGI_IMAGE`. Preview it with `ontzi k8s render`. The pod skips Kubernetes
+  API credentials and local Compose publishes only on loopback.
+- VPS provisioning runs the locked Cargo build as the user invoking sudo.
+  Direct root logins must set `BUILD_USER` to a non-root account.
+- Pin workflow actions and container images, restrict the Docker build
+  context and check in Cargo lockfiles for the workspace and tooling.
+- Correct the guarantees for random nonces and optimized comparisons.
+  Test the authentication, session and crypto guides against the 0.17 APIs.
+  The cookie format and encryption algorithms are unchanged.
+
 ## [0.17.0] - 2026-12-06
 
 A hardening release from a full audit of 0.16.0, plus OpenTelemetry tracing and template layouts. Several fixes change public APIs (marked **BREAKING** under Changed).

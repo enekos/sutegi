@@ -10,17 +10,19 @@
 //! the email part with [`login_key`] so `A@x.co ` and `a@x.co` share a
 //! counter.
 //!
-//! ```ignore
-//! let throttle = Throttle::new(db.clone()); // 5 attempts / 60 s
-//! let keys = [login_key(&email, Some(&ip)), login_key(&email, None)];
-//! for key in &keys {
-//!     if let Some(retry) = throttle.attempt(key)? {
-//!         return Err(Error::too_many_requests(format!("retry in {retry}s")));
+//! ```rust
+//! use sutegi_auth::{Throttle, login_key};
+//! use sutegi_orm::db::Db;
+//!
+//! fn main() -> Result<(), String> {
+//!     let throttle = Throttle::new(Db::memory()?);
+//!     throttle.migrate()?;
+//!     let key = login_key("user@example.com", Some("127.0.0.1"));
+//!     if let Some(retry) = throttle.attempt(&key)? {
+//!         return Err(format!("retry in {retry}s"));
 //!     }
-//! }
-//! match auth.users.authenticate(&email, &pw)? {
-//!     Some(user) => { for k in &keys { throttle.clear(k)?; } /* login */ }
-//!     None => { /* 401 — the attempt is already counted */ }
+//!     // Clear the counter only after successful authentication.
+//!     Ok(())
 //! }
 //! ```
 

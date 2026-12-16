@@ -3,8 +3,8 @@
 > Batteries-included web ergonomics, in Rust — built from `std` up, with a
 > tiny binary and an AI agent as a first-class user.
 
-`sutegi` (Basque: *forge / smithy*) is a web framework for Rust with **zero
-third-party dependencies**. The HTTP/1.1 server, JSON codec, router, ORM query
+`sutegi` (Basque: *forge / smithy*) is a Rust web framework with a **zero-dependency
+core**. The HTTP/1.1 server, JSON codec, router, ORM query
 builder, and LLM tool layer are all hand-built on the standard library. No
 tokio, no hyper, no serde, no `clap`.
 
@@ -126,7 +126,7 @@ what you use:
 | `graceful` |   | SIGTERM/SIGINT draining (libc) |
 | `otel`     |   | OpenTelemetry tracing: request, DB and job spans, OTLP/HTTP export, `/__traces` (pure std) — [guide](docs/TRACING.md) |
 | `hexagon`  |   | hexagonal/clean-architecture primitives |
-| `session`  |   | signed-cookie sessions (HMAC-SHA256) |
+| `session`  |   | encrypted cookie sessions (ChaCha20-Poly1305) |
 | `auth`     |   | the user system: passwords, `Users`, login sessions, guards, API tokens |
 | `template` |   | Blade-style template engine (`{{ }}`, `@if`, `@foreach`, `@include`) |
 | `mail`     |   | `Email` builder + themed messages + `Transport` seam + drivers |
@@ -221,12 +221,14 @@ pass straight through).
 ./ontzi curl /api/todos
 ./ontzi logs
 ./ontzi down
-./ontzi k8s apply       # or apply the Kubernetes manifests (deploy/k8s/)
+# Set SUTEGI_IMAGE to the full repository@sha256:digest from your registry.
+./ontzi k8s render      # inspect the manifest offline
+./ontzi k8s apply
 ```
 
 `deploy/k8s/deployment.yaml` shows the production shape: 3 replicas, liveness/
-readiness probes on the built-ins, `terminationGracePeriodSeconds` + a `preStop`
-hook for clean draining, Prometheus scrape annotations, and small resource asks
+readiness probes on the built-ins, a 30-second drain window,
+Prometheus scrape annotations, and small resource asks
 (the binary is tiny, so `requests: 32Mi`).
 
 ## Architecture: building clean apps (hexagonal)
@@ -447,57 +449,26 @@ A handler that can outrun the visibility timeout should say it is still alive
 
 ## Auth: the user system
 
-`--features auth,sqlite` (or `auth,postgres`) gives you the Laravel `auth`
-scaffolding with zero third-party dependencies:
+`--features auth,sqlite` (or `auth,postgres`) enables authentication
+with your chosen database backend.
 
 - **Passwords** — PBKDF2-HMAC-SHA256 as PHC strings (`$pbkdf2-sha256$i=600000$…`),
-  per-password random salts, OWASP default work factor, constant-time verify,
+  per-password random salts, OWASP default work factor,
   `needs_rehash` for upgrading old hashes at login.
 - **`Users<B>`** — register / authenticate / find / roles over any `Backend`.
-  Hashes never leave the store; unknown emails burn the same PBKDF2 time as
-  wrong passwords.
-- **Sessions** — signed cookies (`sutegi-session`) with the expiry stamped
-  *inside the signed payload*, so a stolen cookie dies on schedule no matter
-  what the client claims.
+  Hashes stay in the store. Unknown emails also trigger PBKDF2 work.
+- **Sessions** — [encrypted cookies](docs/reference/sessions.md) with
+  server-enforced expiry and revocable login sessions.
 - **Guards** — `require_auth` / `require_role` / `require_token`, plugged into
   route groups.
 - **API tokens** — the agent door: `Tokens::issue` mints `stg_…` bearer tokens
   (plaintext shown once, only its SHA-256 stored), agents authenticate with
   `Authorization: Bearer` and never touch cookies.
 
-```rust
-use sutegi::prelude::*;
-use std::sync::Arc;
-
-let db = Db::open("app.db").unwrap();
-let users = Users::new(db.clone());
-users.migrate().unwrap();
-let auth = Arc::new(Auth::new(users, Sessions::new(secret.as_bytes())));
-
-App::new("app")
-    .post("/login", "Log in.", {
-        let auth = auth.clone();
-        move |c| {
-            let body = c.json()?;
-            let (email, pw) = (body.get("email").and_then(Json::as_str).unwrap_or(""),
-                               body.get("password").and_then(Json::as_str).unwrap_or(""));
-            match auth.users.authenticate(email, pw)? {
-                Some(u) => Ok::<_, Error>(auth.login(c.req, &u, json(200, &u.to_json()))),
-                None => Err(Error::unauthorized("bad credentials")),
-            }
-        }
-    })
-    .group("/admin", vec![mw(require_role(auth.clone(), "admin"))], |g| {
-        g.get("/users", "All users.", |c| {
-            let auth = c.state::<Arc<Auth<Db>>>();
-            Ok::<_, Error>(json(200, &Json::arr(
-                auth.users.list()?.iter().map(User::to_json).collect())))
-        })
-    })
-```
-
-See `examples/auth` for the full working app (registration, admin bootstrap,
-token minting, an agent-guarded `/api` group).
+The [authentication guide](docs/reference/auth.md) has a tested login
+handler with throttling, fallible cookie creation and role guards.
+See [the runnable demo](examples/auth/src/main.rs) for registration, admin
+bootstrap, token minting and an agent-guarded API group.
 
 ## Templates
 

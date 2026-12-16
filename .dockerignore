@@ -1,5 +1,15 @@
-/target
-**/target
-.git
-*.md
-deploy/k8s
+# The builder needs workspace manifests, Rust sources and embedded assets.
+# Keep local environment files, credentials, data and build products out.
+**
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/*/Cargo.toml
+!crates/*/src/**/*.rs
+!crates/sutegi-channels/client/sutegi-channels.js
+!crates/sutegi-pgext/csrc/sutegi_pgext.c
+!crates/sutegi-pgext/csrc/sutegi_pgext.h
+!examples/*/Cargo.toml
+!examples/*/src/**/*.rs
+!examples/call/src/index.html
+!examples/call/src/client.js

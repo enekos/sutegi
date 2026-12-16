@@ -27,16 +27,14 @@ services:
     stop_grace_period: 30s
 
   lb:
-    image: nginx:alpine
+    image: nginx:alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     depends_on:
       - app
     ports:
-      - "8080:80"
+      - "127.0.0.1:8080:80"
     volumes:
       - ./deploy/nginx.conf:/etc/nginx/nginx.conf:ro
 
 # NOTE: state is per-replica. The in-process queue and (in-memory/file) SQLite
 # live inside each container, so a todo created on replica A is not visible on
-# replica B. For shared state across replicas/pods, point DATABASE_PATH at a
-# shared volume, or wait for the planned network-DB (Postgres) + durable-queue
-# drivers. The request/route/AI surface itself is fully stateless and scales now.
+# replica B. Use PostgreSQL for shared state across pods.

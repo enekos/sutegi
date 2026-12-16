@@ -350,7 +350,9 @@ Finally, `ontzi` (Basque: vessel / container) wraps Docker Compose: spin up N re
 ./ontzi up 3            # 3 replicas + LB on http://localhost:8080
 ./ontzi curl /api/todos
 ./ontzi logs
-./ontzi k8s apply      # apply deploy/k8s/ (probes, drain, metrics)
+# Set SUTEGI_IMAGE to the full repository@sha256:digest from your registry.
+./ontzi k8s render      # inspect the manifest offline
+./ontzi k8s apply
 ```
 
 > [!TIP]

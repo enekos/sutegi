@@ -60,9 +60,8 @@ license = "MIT"
 repository = "https://github.com/enekos/sutegi"
 authors = ["Eneko Sarasola"]
 
-# sutegi has ZERO third-party dependencies by design.
-# Everything (HTTP/1.1, JSON, routing, ORM query builder, CLI) is built on std only.
-# This keeps the release binary tiny and the surface fully auditable by humans and agents.
+# The facade without default features uses only local crates and std.
+# The workspace lockfile also covers optional features, tooling and tests.
 
 [profile.release]
 opt-level = "z"     # optimize for size

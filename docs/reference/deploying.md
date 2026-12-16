@@ -7,8 +7,20 @@ With the `graceful` feature, `.serve()` does the right thing for a rolling updat
 ./ontzi curl /api/todos
 ./ontzi logs
 ./ontzi down
-./ontzi k8s apply      # promote deploy/k8s/ — probes, drain, Prometheus annotations wired
+# Set SUTEGI_IMAGE to the full repository@sha256:digest from your registry.
+./ontzi k8s render      # inspect the manifest offline
+./ontzi k8s apply
 ```
+
+Compose publishes the load balancer on `127.0.0.1:8080`. The app containers
+remain on the Compose network.
+
+For Kubernetes, publish the application image to your registry first. Set
+`SUTEGI_IMAGE` to the immutable reference from that push, for example
+`export SUTEGI_IMAGE="registry.example.com/team/sutegi-todo@$DIGEST"`
+where `DIGEST` includes the `sha256:` prefix. Use the same value for render and
+apply. The manifest is a template and the pod does not mount Kubernetes API
+credentials. Deleting the resources with `./ontzi k8s delete` needs no image.
 
 ```mermaid
 flowchart LR

@@ -58,9 +58,9 @@ pub fn hash_password_with(password: &str, iterations: u32) -> Result<String, Str
     ))
 }
 
-/// Verify a password against a stored PHC string, in constant time over the
-/// derived keys. Any parse failure — including an iteration count outside
-/// [`MIN_ITERATIONS`]`..=`[`MAX_ITERATIONS`] — is simply `false`.
+/// Verify a password against a stored PHC string. Compare the derived keys
+/// with [`sutegi_crypto::constant_time_eq`]. Parse failures, including a count outside
+/// [`MIN_ITERATIONS`]`..=`[`MAX_ITERATIONS`], return `false`.
 pub fn verify_password(password: &str, stored: &str) -> bool {
     let Some((iterations, salt, expected)) = parse_phc(stored) else {
         return false;

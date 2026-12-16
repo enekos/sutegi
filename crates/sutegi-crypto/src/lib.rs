@@ -1,24 +1,20 @@
 //! sutegi's shared pure-`std` cryptographic primitives: SHA-256 (one-shot and
 //! streaming [`Sha256`]), HMAC-SHA-256, PBKDF2-HMAC-SHA-256, HKDF-SHA-256,
 //! ChaCha20-Poly1305 AEAD ([`seal`]/[`open`]),
-//! MD5 (legacy Postgres auth only), hex, Base64, constant-time comparison,
+//! MD5 (legacy Postgres auth only), hex, Base64, byte comparison,
 //! OS randomness — plus the epoch clock helpers ([`now_secs`]/[`now_millis`])
 //! every row-stamping crate shares.
 //!
 //! Born inside the Postgres driver (SCRAM-SHA-256 needs the full HMAC/PBKDF2
 //! chain) and extracted once it grew more consumers: `sutegi-pg` (SCRAM),
-//! `sutegi-storage` (S3 SigV4 presigning), `sutegi-session` (signed cookies),
-//! and `sutegi-auth` (password hashing, API tokens). One audited copy, **zero
-//! third-party crates** — small, self-contained, and covered by published
-//! known-answer test vectors at the bottom of the file.
+//! `sutegi-storage` (S3 SigV4 presigning), `sutegi-session` (encrypted cookies),
+//! and `sutegi-auth` (password hashing, API tokens). These implementations
+//! have published test vectors but have not had an independent audit.
 //!
-//! The AEAD is ChaCha20-Poly1305 (RFC 8439), deliberately not AES: ChaCha20 is
-//! add-rotate-xor only, so a plain-software implementation is constant-time by
-//! construction, while software AES needs table lookups that leak key material
-//! through cache timing. Only the misuse-resistant [`seal`]/[`open`] pair and
-//! the explicit-nonce [`chacha20_poly1305_seal`]/[`chacha20_poly1305_open`]
-//! are exposed — the raw stream cipher stays private so unauthenticated
-//! encryption can't be reached for by accident.
+//! The AEAD is ChaCha20-Poly1305 (RFC 8439). See [`seal`] for the random
+//! nonce policy and [`chacha20_poly1305_seal`] for explicit allocation.
+//! Only authenticated encryption is exposed. Source-level data-independent
+//! operations alone cannot guarantee timing properties of compiled code.
 
 // ---------------------------------------------------------------------------
 // SHA-256 (FIPS 180-4)
@@ -417,9 +413,10 @@ pub fn from_hex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Constant-time byte-slice equality, for comparing MACs, signatures, and
-/// token hashes without leaking a mismatch position through timing. Lengths
-/// are compared first (length is not secret in those uses).
+/// Compare MACs, signatures and token hashes of public length. The loop
+/// accumulates every byte difference for equal lengths. Timing properties
+/// depend on the compiler, target and surrounding code. [`std::hint::black_box`]
+/// is a best-effort optimization barrier with no cryptographic guarantee.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -428,8 +425,6 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     for i in 0..a.len() {
         diff |= a[i] ^ b[i];
     }
-    // black_box keeps the optimizer from proving anything about `diff` and
-    // rewriting the accumulation into an early-exit compare.
     std::hint::black_box(diff) == 0
 }
 
@@ -739,10 +734,8 @@ fn aead_tag(poly_key: &[u8; 32], aad: &[u8], ct: &[u8]) -> [u8; 16] {
 /// ChaCha20-Poly1305 encrypt-and-authenticate (RFC 8439 §2.8): returns
 /// `ciphertext ‖ 16-byte tag`. `aad` is authenticated but not encrypted.
 ///
-/// A `(key, nonce)` pair must **never** encrypt two different plaintexts —
-/// reuse forfeits both confidentiality and authenticity. Unless you have a
-/// counter or other unique-nonce scheme, use [`seal`], which draws the nonce
-/// from OS randomness for you.
+/// Use a unique nonce for every invocation under the same key, including
+/// across processes and restarts. See [RFC 8439 §2.8](https://www.rfc-editor.org/rfc/rfc8439#section-2.8).
 pub fn chacha20_poly1305_seal(
     key: &[u8; 32],
     nonce: &[u8; 12],
@@ -759,8 +752,8 @@ pub fn chacha20_poly1305_seal(
 
 /// ChaCha20-Poly1305 verify-then-decrypt: the inverse of
 /// [`chacha20_poly1305_seal`]. `None` on any tampering — wrong key, nonce,
-/// aad, truncation, or a flipped bit anywhere. The tag is checked (in
-/// constant time) **before** anything is decrypted.
+/// aad, truncation, or a flipped bit anywhere. The tag is checked with
+/// [`constant_time_eq`] **before** anything is decrypted.
 pub fn chacha20_poly1305_open(
     key: &[u8; 32],
     nonce: &[u8; 12],
@@ -780,11 +773,13 @@ pub fn chacha20_poly1305_open(
     Some(pt)
 }
 
-/// Encrypt `plaintext` under `key` with a fresh random nonce: returns
-/// `nonce(12) ‖ ciphertext ‖ tag(16)`, +28 bytes over the plaintext. This is
-/// the API consumers should reach for — nonce reuse, the one catastrophic
-/// AEAD failure mode, is impossible by construction. Errors only if OS
-/// randomness is unavailable.
+/// Encrypt with a 96-bit nonce sampled from the OS. Returns
+/// `nonce(12) ‖ ciphertext ‖ tag(16)` or an error if randomness is unavailable.
+///
+/// Sampling allows collisions. Count all encryptions under the same key
+/// across all replicas when setting key-rotation limits. For guaranteed
+/// uniqueness, use [`chacha20_poly1305_seal`] with a unique per-key nonce
+/// allocator that survives restarts.
 ///
 /// Derive `key` from a master secret with [`hkdf_sha256`], e.g.
 /// `hkdf_sha256(master, b"", b"kv-enc", 32).try_into().unwrap()` — never
@@ -957,6 +952,15 @@ mod tests {
         assert!(!constant_time_eq(b"same", b"sam0"));
         assert!(!constant_time_eq(b"short", b"longer"));
         assert!(constant_time_eq(b"", b""));
+        // MACs and token hashes can differ at any byte, including the edges.
+        for len in [16, 32, 64] {
+            let expected = vec![0x5a; len];
+            for index in 0..len {
+                let mut changed = expected.clone();
+                changed[index] ^= 0x80;
+                assert!(!constant_time_eq(&expected, &changed));
+            }
+        }
     }
 
     #[test]
@@ -1073,7 +1077,7 @@ mod tests {
         }
 
         let sealed = seal(&key, b"attack at dawn").unwrap();
-        // Fresh nonce every call: same plaintext, different ciphertext.
+        // Smoke check for fresh randomness, not a proof of uniqueness.
         assert_ne!(sealed, seal(&key, b"attack at dawn").unwrap());
         // Wrong key, tampering, truncation all reject.
         let mut other_key = key;

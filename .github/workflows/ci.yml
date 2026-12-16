@@ -6,6 +6,9 @@ on:
     tags: ["v*"]
   pull_request: # Includes dependent PRs whose base is another stack branch.
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   # Warnings from workspace crates fail the build (Cargo's `build.warnings`).
@@ -27,7 +30,7 @@ jobs:
         # pgvector image = stock Postgres 16 + the pgvector extension, so the
         # embedding-column tests (vector(dim), pgvector distance operators) run
         # in CI alongside the plain jsonb / query-builder / durable-queue tests.
-        image: pgvector/pgvector:pg16
+        image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
         env:
           POSTGRES_USER: sutegi
           POSTGRES_PASSWORD: secret
@@ -41,22 +44,24 @@ jobs:
           --health-retries 5
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       # The exact toolchain and components come from rust-toolchain.toml.
       - name: Install Rust toolchain
         run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Format
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Test (all features)
-        run: cargo test --all-features
+        run: cargo test --locked --all-features
         env:
           SUTEGI_PG_TEST_URL: postgres://sutegi:secret@localhost:5432/sutegi_test
 
@@ -67,7 +72,7 @@ jobs:
       # in coverage — the harness can't rot away unnoticed.
       - name: Adversarial / fuzz suite (must exist and pass)
         run: >-
-          cargo test --all-features --test fuzz
+          cargo test --locked --all-features --test fuzz
           -p sutegi-json
           -p sutegi-http
           -p sutegi-crypto
@@ -75,6 +80,7 @@ jobs:
           -p sutegi-mail
           -p sutegi-storage
           -p sutegi-session
+          -p sutegi-ws
 
       # Differential oracle: sutegi's hand-rolled JSON parser vs serde_json,
       # in an excluded workspace so the reference dep never enters the shipped
@@ -82,10 +88,13 @@ jobs:
       # cargo-fuzz targets under fuzz/ are for a dedicated long-running job, not
       # this gate.)
       - name: Differential oracle (vs serde_json)
-        run: cd differential && cargo test
+        run: cd differential && cargo test --locked
+
+      - name: Check standalone fuzz workspace lockfile
+        run: cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 > /dev/null
 
       - name: Build (zero-dep core, no default features)
-        run: cargo build --no-default-features
+        run: cargo build --locked -p sutegi --no-default-features
 
   # sutegi-pgext end to end: build the demo extension with `sutegi pgext`,
   # load it into PostgreSQL and run its SQL tests (errors,
@@ -102,12 +111,14 @@ jobs:
     env:
       PG_MAJOR: ${{ matrix.postgres }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       # From the PostgreSQL project's own apt repository (PGDG): the
       # runner image's preinstalled client packages clash with Ubuntu's
@@ -135,11 +146,13 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Install latest stable
         run: rustup toolchain install stable --profile minimal --component clippy
       - name: Clippy (latest stable)
-        run: cargo +stable clippy --all-targets --all-features -- -D warnings
+        run: cargo +stable clippy --locked --all-targets --all-features -- -D warnings
 
   # Statistical perf gate: run the aatxe bench suite on HEAD and on the base
   # ref, on the same runner, and fail (exit 2) when any bench regresses past
@@ -150,8 +163,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           path: sutegi
           fetch-depth: 0
       # Pinned by sutegi/rust-toolchain.toml, so HEAD and base bench on the
@@ -160,7 +174,7 @@ jobs:
         working-directory: sutegi
         run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: sutegi/benches
 
@@ -190,9 +204,14 @@ jobs:
           # Older base commits require a sibling SDK checkout. Use the registry
           # SDK selected for HEAD when comparing across that migration.
           sdk_pin=$(sed -n '/^aatxe-bench = "=/p' benches/Cargo.toml)
-          git checkout "origin/${{ github.base_ref }}"
+          # A pre-lockfile base needs the same resolution as HEAD.
+          cp benches/Cargo.lock "$RUNNER_TEMP/bench-head.lock"
+          git checkout "origin/$GITHUB_BASE_REF"
+          if [[ ! -f benches/Cargo.lock ]]; then
+            cp "$RUNNER_TEMP/bench-head.lock" benches/Cargo.lock
+          fi
           sed -i "s|^aatxe-bench = { path = \"../../aatxe/sdk/rust\" }$|$sdk_pin|" benches/Cargo.toml
-          make -s bench > /dev/null
+          (cd benches && cargo run --locked --release --bin sutegi-bench) > /dev/null
 
       - name: Compare (fail on regression)
         if: github.event_name == 'pull_request'
@@ -238,7 +257,7 @@ jobs:
 
       - name: Publish report (push)
         if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: aatxe-runreport
           path: /tmp/head.json

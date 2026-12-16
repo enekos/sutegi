@@ -13,7 +13,7 @@
 //! | `validate` | sutegi-validate | request / tool validation |
 //! | `queue`    | sutegi-queue (+ orm) | durable job queue over the Backend seam (SQLite or Postgres) |
 //! | `events`   | sutegi-events (+ orm) | event sourcing: append-only event store, aggregates, projections |
-//! | `session`  | sutegi-session  | signed-cookie sessions (HMAC-SHA256) + CSRF tokens |
+//! | `session`  | sutegi-session  | encrypted cookie sessions (ChaCha20-Poly1305) + CSRF tokens |
 //! | `auth`     | sutegi-auth (+ session/orm) | the user system: passwords, Users, guards, API tokens, remember-me, login throttling |
 //! | `template` | sutegi-template | Blade-style template engine (`{{ }}`, `@if`, `@foreach`, `@include`, `@extends`) |
 //! | `mail`     | sutegi-mail (+ template) | Email builder, themed messages, Transport seam, smtp/sendmail/log drivers |

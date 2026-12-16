@@ -11,16 +11,19 @@
 //! third-party dependencies**.
 //!
 //! [`Sessions::token`] is the other half: short HMAC-signed tokens bound to a
-//! purpose and an expiry. Token payloads are **signed, not encrypted** —
-//! anyone holding one can read its value, so never put secrets in it.
+//! purpose and an expiry. Token holders can read the signed payload,
+//! so keep secrets out of it.
 //!
-//! ```ignore
-//! let sessions = Sessions::new(b"a-32+ byte secret from your config");
+//! ```rust
+//! use sutegi_session::Sessions;
+//! use sutegi_json::Json;
+//! use sutegi_web::{Request, Response};
 //!
-//! // in a handler:
-//! let mut s = sessions.load(req);
-//! s.set("user_id", Json::int(42));
-//! sessions.save(&s, json(200, &Json::obj(vec![("ok", Json::Bool(true))])))?
+//! fn save_cart(sessions: &Sessions, req: &Request) -> Result<Response, String> {
+//!     let mut cart = sessions.load(req);
+//!     cart.set("last_item", Json::str("sku-42"));
+//!     sessions.save(&cart, Response::new(200))
+//! }
 //! ```
 
 use std::collections::BTreeMap;
@@ -252,8 +255,8 @@ impl Sessions {
         Ok(token)
     }
 
-    /// Whether `presented` matches the session's CSRF token, in constant
-    /// time. A session without a token matches nothing.
+    /// Compare `presented` with the session's CSRF token using
+    /// [`sutegi_crypto::constant_time_eq`]. A session without a token matches nothing.
     pub fn verify_csrf(&self, session: &Session, presented: &str) -> bool {
         match session.get_str(CSRF_KEY) {
             Some(t) if !presented.is_empty() => {
@@ -536,7 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn csrf_mints_once_and_verifies_constant_time() {
+    fn csrf_mints_once_and_verifies_after_cookie_roundtrip() {
         let s = Sessions::new(KEY).insecure();
         let mut sess = s.load(&req_with_cookie("x", ""));
         let t1 = s.csrf(&mut sess).unwrap();
