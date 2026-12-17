@@ -251,7 +251,10 @@ flowchart LR
 1. `cargo metadata` locates the crate's library target.
 2. The build scans every `.rs` file under the lib's directory for
    `#[pg_function]`. It maps each signature to SQL, much as gopgext's `go/ast`
-   pass does. On the Rust side, the attribute macro emits an `extern "C"`
+   pass does. Symbolic links are followed once, so aliases don't produce
+   duplicate functions and directory links can't create a traversal cycle.
+   Unreadable directory entries fail the build instead of silently omitting
+   source. On the Rust side, the attribute macro emits an `extern "C"`
    wrapper (`sutegi_pgext_fn_<name>`) that reads each argument through
    `FromArg` and hands the result back through `IntoReturn`.
 3. `cargo rustc` builds the static library and prints the native libraries
