@@ -110,7 +110,7 @@ fn has_kind(target: &Json, kind: &str) -> bool {
 
 fn package(manifest: &Path) -> Result<Package, String> {
     let out = run_capture(
-        Command::new("cargo")
+        cargo()
             .args([
                 "metadata",
                 "--no-deps",
@@ -163,20 +163,40 @@ fn package(manifest: &Path) -> Result<Package, String> {
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let mut entries: Vec<_> = std::fs::read_dir(dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .collect();
-    entries.sort();
-    for path in entries {
-        if out.len() > MAX_SOURCE_FILES {
-            return Err(format!("more than {MAX_SOURCE_FILES} source files"));
-        }
-        if path.is_dir() {
-            rust_files(&path, out)?;
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            out.push(path);
+    let mut pending = vec![dir.to_path_buf()];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(path) = pending.pop() {
+        let metadata = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if metadata.is_dir() {
+            let canonical = path
+                .canonicalize()
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            if !visited.insert(canonical) {
+                continue;
+            }
+            let mut entries = std::fs::read_dir(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .map(|entry| {
+                    entry
+                        .map(|entry| entry.path())
+                        .map_err(|e| format!("{}: {e}", path.display()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            entries.sort();
+            pending.extend(entries.into_iter().rev());
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            if !metadata.is_file() {
+                return Err(format!("{} is not a regular file", path.display()));
+            }
+            let canonical = path
+                .canonicalize()
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            if visited.insert(canonical) {
+                if out.len() >= MAX_SOURCE_FILES {
+                    return Err(format!("more than {MAX_SOURCE_FILES} source files"));
+                }
+                out.push(path);
+            }
         }
     }
     Ok(())
@@ -240,12 +260,17 @@ fn extra_sql(dir: &Path) -> Result<Vec<(String, String)>, String> {
     if !sql_dir.is_dir() {
         return Ok(Vec::new());
     }
-    let mut paths: Vec<_> = std::fs::read_dir(&sql_dir)
+    let mut paths = std::fs::read_dir(&sql_dir)
         .map_err(|e| format!("{}: {e}", sql_dir.display()))?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
+        .map(|entry| {
+            entry
+                .map(|entry| entry.path())
+                .map_err(|e| format!("{}: {e}", sql_dir.display()))
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
         .filter(|p| p.extension().is_some_and(|e| e == "sql"))
-        .collect();
+        .collect::<Vec<_>>();
     paths.sort();
     paths
         .into_iter()
@@ -678,6 +703,50 @@ mod tests {
             err.contains("SQL function a(integer) is already defined by a"),
             "{err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_sources_are_scanned_once() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sutegi-pgext-source-link-{}-{nonce}",
+            std::process::id()
+        ));
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("lib.rs"), "#[pg_function] fn a(x: i32) {}\n").unwrap();
+        std::os::unix::fs::symlink("lib.rs", src.join("alias.rs")).unwrap();
+
+        let result = scan_dir(&dir, &src);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let functions = result.unwrap();
+        assert_eq!(functions.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_symlink_cycles_are_ignored() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sutegi-pgext-directory-link-{}-{nonce}",
+            std::process::id()
+        ));
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("lib.rs"), "#[pg_function] fn a(x: i32) {}\n").unwrap();
+        std::os::unix::fs::symlink(".", src.join("again")).unwrap();
+
+        let result = scan_dir(&dir, &src);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let functions = result.unwrap();
+        assert_eq!(functions.len(), 1);
     }
 
     #[test]
