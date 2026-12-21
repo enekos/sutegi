@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING** — WebSocket callback dispatch (`Ws::dispatch`, `Channels::dispatch`) runs on the actor runtime: one blocking actor per connection, ordered by its mailbox, with the close callback always delivered. `DispatchConfig` gains `runtime` to share an app's actor runtime (connections then appear in `/__actors`); its other limits keep their meaning. `ActorRef::tell_control` sends past a full mailbox, for control messages.
 - ETS-style `Table` / `TableReader` (a sharded map an actor owns via `Ctx::table`, emptied when it exits, read directly by others) and pg-style process groups: `Runtime::join`, `leave`, `members`, `broadcast`, left automatically on exit.
 - `examples/actors-load` measures spawn rate, idle memory, ping-pong, ring, fan-in, `ask` and skynet.
+- Dependencies: `rusqlite` 0.44 (bundled SQLite 3.55) and `syn` 3 for `sutegi-macros`.
 
 ### Security
 
