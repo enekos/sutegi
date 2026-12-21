@@ -179,6 +179,10 @@ struct Feed {
 #[derive(Default)]
 struct Dirty {
     tables: HashSet<String>,
+    /// Newly registered subscriptions to requery once: a write that
+    /// committed between their initial query and registration had no
+    /// subscription to wake.
+    subs: HashSet<u64>,
     /// Requery every watch (after a Postgres reconnect, or set overflow).
     resync: bool,
     shutdown: bool,
@@ -187,6 +191,7 @@ struct Dirty {
 /// One worker round's work.
 struct Batch {
     tables: HashSet<String>,
+    subs: HashSet<u64>,
     resync: bool,
 }
 
@@ -195,6 +200,17 @@ impl Feed {
         let mut d = lock(&self.state);
         if d.tables.len() < MAX_DIRTY {
             d.tables.insert(watch_key(table));
+        } else {
+            d.resync = true;
+        }
+        self.wake.notify_one();
+    }
+
+    /// Requery one subscription in the next round.
+    fn recheck(&self, id: u64) {
+        let mut d = lock(&self.state);
+        if d.subs.len() < MAX_DIRTY {
+            d.subs.insert(id);
         } else {
             d.resync = true;
         }
@@ -216,7 +232,7 @@ impl Feed {
     /// then take everything dirty. `None` once shut down.
     fn next_batch(&self) -> Option<Batch> {
         let mut d = lock(&self.state);
-        while d.tables.is_empty() && !d.resync && !d.shutdown {
+        while d.tables.is_empty() && d.subs.is_empty() && !d.resync && !d.shutdown {
             d = self.wake.wait(d).unwrap_or_else(PoisonError::into_inner);
         }
         let deadline = Instant::now() + DEBOUNCE;
@@ -235,6 +251,7 @@ impl Feed {
         }
         Some(Batch {
             tables: std::mem::take(&mut d.tables),
+            subs: std::mem::take(&mut d.subs),
             resync: std::mem::take(&mut d.resync),
         })
     }
@@ -372,6 +389,10 @@ impl<B: Backend + Clone + Send + Sync + 'static> Watcher<B> {
             slot: Slot::new(snapshot),
         });
         lock(&self.registry.subs).insert(id, sub.clone());
+        // The initial query ran before registration, so a write committed in
+        // between woke no one. Requery once from the worker, which serializes
+        // it with every later round.
+        self.feed.recheck(id);
         Ok(Subscription {
             id,
             registry: self.registry.clone(),
@@ -411,9 +432,11 @@ fn snapshot_of(rows: &[Json], pk: &str) -> Result<Snapshot, String> {
 fn worker<B: Backend>(backend: B, registry: Arc<Registry>, feed: Arc<Feed>) {
     while let Some(batch) = feed.next_batch() {
         let due: Vec<Arc<Sub>> = lock(&registry.subs)
-            .values()
-            .filter(|s| batch.resync || batch.tables.contains(&s.key))
-            .cloned()
+            .iter()
+            .filter(|(id, s)| {
+                batch.resync || batch.tables.contains(&s.key) || batch.subs.contains(id)
+            })
+            .map(|(_, s)| s.clone())
             .collect();
         for sub in due {
             // A failed requery skips this round rather than killing the
@@ -742,6 +765,81 @@ mod tests {
         assert_eq!(
             change.to_json().get("table").and_then(Json::as_str),
             Some("todos")
+        );
+    }
+
+    /// A backend whose first read commits a write right after it, then
+    /// stalls past the worker's debounce, as a preempted `watch()` would.
+    #[cfg(feature = "sqlite")]
+    #[derive(Clone)]
+    struct WriteAfterFirstRead {
+        db: crate::db::Db,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[cfg(feature = "sqlite")]
+    impl Backend for WriteAfterFirstRead {
+        fn query(&self, sql: &str, params: &[crate::value::Value]) -> Result<Vec<Json>, String> {
+            let rows = self.db.query(sql, params)?;
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.db.execute(
+                    "INSERT INTO todos (title, done) VALUES (?, ?)",
+                    &[
+                        crate::value::Value::Text("raced".into()),
+                        crate::value::Value::Bool(false),
+                    ],
+                )?;
+                std::thread::sleep(DEBOUNCE * 8);
+            }
+            Ok(rows)
+        }
+        fn execute(&self, sql: &str, params: &[crate::value::Value]) -> Result<usize, String> {
+            self.db.execute(sql, params)
+        }
+        fn insert(
+            &self,
+            table: &str,
+            cols: &[(&str, crate::value::Value)],
+            pk: &str,
+        ) -> Result<i64, String> {
+            self.db.insert(table, cols, pk)
+        }
+        fn upsert(
+            &self,
+            table: &str,
+            cols: &[(&str, crate::value::Value)],
+            conflict: &str,
+            pk: &str,
+        ) -> Result<i64, String> {
+            self.db.upsert(table, cols, conflict, pk)
+        }
+        fn migrate(&self, schema: &crate::value::TableSchema) -> Result<(), String> {
+            self.db.migrate(schema)
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn a_write_between_the_initial_query_and_registration_is_delivered() {
+        let (db, _unused) = watched_db();
+        let feed = Arc::new(Feed::default());
+        let hook_feed = feed.clone();
+        db.set_change_hook(Arc::new(move |table: &str| hook_feed.changed(table)));
+        let backend = WriteAfterFirstRead {
+            db,
+            armed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        };
+        let watcher = Watcher::assemble(backend, feed, Box::new(|_, _| Ok(())), None).unwrap();
+
+        let sub = watcher.watch(QueryBuilder::table("todos"), "id").unwrap();
+        assert!(sub.rows().is_empty());
+        let change = sub
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the raced insert must reach the subscription");
+        assert_eq!(change.added.len(), 1);
+        assert_eq!(
+            change.added[0].get("title").and_then(Json::as_str),
+            Some("raced")
         );
     }
 
