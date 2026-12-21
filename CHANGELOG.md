@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Test the authentication, session and crypto guides against the 0.17 APIs.
   The cookie format and encryption algorithms are unchanged.
 
+### Fixed
+
+- ORM `watch()`: a write committed between a watch's initial query and its registration no longer goes undelivered. Each new watch is requeried once by the worker after it registers.
+
 ## [0.17.0] - 2026-12-06
 
 A hardening release from a full audit of 0.16.0, plus OpenTelemetry tracing and template layouts. Several fixes change public APIs (marked **BREAKING** under Changed).
