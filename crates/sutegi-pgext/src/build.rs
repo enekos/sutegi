@@ -166,7 +166,20 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let mut pending = vec![dir.to_path_buf()];
     let mut visited = std::collections::HashSet::new();
     while let Some(path) = pending.pop() {
-        let metadata = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let is_source = path.extension().is_some_and(|extension| extension == "rs");
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            // A dangling link to anything but a `.rs` file has nothing to scan.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && !is_source
+                    && path != dir
+                    && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
         if metadata.is_dir() {
             let canonical = path
                 .canonicalize()
@@ -184,7 +197,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
                 .collect::<Result<Vec<_>, _>>()?;
             entries.sort();
             pending.extend(entries.into_iter().rev());
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
+        } else if is_source {
             if !metadata.is_file() {
                 return Err(format!("{} is not a regular file", path.display()));
             }
@@ -747,6 +760,74 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let functions = result.unwrap();
         assert_eq!(functions.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_links_to_non_source_files_are_skipped() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sutegi-pgext-dangling-link-{}-{nonce}",
+            std::process::id()
+        ));
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("lib.rs"), "#[pg_function] fn a(x: i32) {}\n").unwrap();
+        std::os::unix::fs::symlink("missing.md", src.join("NOTES.md")).unwrap();
+        std::os::unix::fs::symlink("missing-dir", src.join("generated")).unwrap();
+
+        let result = scan_dir(&dir, &src);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(result.unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_source_links_fail_the_scan() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sutegi-pgext-dangling-source-{}-{nonce}",
+            std::process::id()
+        ));
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("lib.rs"), "#[pg_function] fn a(x: i32) {}\n").unwrap();
+        std::os::unix::fs::symlink("missing.rs", src.join("gone.rs")).unwrap();
+
+        let result = scan_dir(&dir, &src);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(result.unwrap_err().contains("gone.rs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_regular_source_files_fail_the_scan() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sutegi-pgext-fifo-source-{}-{nonce}",
+            std::process::id()
+        ));
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("lib.rs"), "#[pg_function] fn a(x: i32) {}\n").unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(src.join("pipe.rs"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let result = scan_dir(&dir, &src);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(result.unwrap_err().contains("not a regular file"));
     }
 
     #[test]
