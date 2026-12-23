@@ -97,6 +97,8 @@ A hardening release from a full audit of 0.16.0, plus OpenTelemetry tracing and 
 - Web: HEAD falls back to GET routes, and 405 responses carry `Allow`. A panicking handler still runs after-middleware, the access log and metrics.
 - Validate: schemas with keywords the validator can't enforce are refused at tool registration. Type arrays, `const`, exclusive bounds, `additionalProperties`, item counts, `uniqueItems`, `allOf`/`anyOf`/`oneOf`/`not` and common formats are enforced. NaN and infinity fail numeric rules.
 - pgext: the out-of-memory hook only raises FATAL on the backend thread.
+- pgext: source discovery follows each symlinked file or directory once,
+  rejects unreadable directory entries, and honors `CARGO` for metadata.
 - REPL: `connect` supports a bearer token (`SUTEGI_TOKEN` in the CLI) and caps responses.
 - Templates: a non-ASCII character outside quotes in an `@if` condition (`@if(ñ > 1)`) panicked at compile time.
 
