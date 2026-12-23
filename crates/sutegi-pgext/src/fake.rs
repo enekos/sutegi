@@ -268,6 +268,7 @@ pub(crate) unsafe fn sx_check_interrupts(call: *mut RawCall) -> bool {
     !unsafe { fake(call) }.poisoned()
 }
 
+#[allow(clippy::too_many_arguments, reason = "mirrors the C signature")]
 pub(crate) unsafe fn sx_spi_exec(
     call: *mut RawCall,
     _sql: *const c_char,
@@ -275,6 +276,7 @@ pub(crate) unsafe fn sx_spi_exec(
     _nparams: i32,
     _params: *const RawValue,
     _limit: i64,
+    keep: u64,
     out: *mut *const RawSpiResult,
 ) -> bool {
     // SAFETY: fake ABI contract.
@@ -286,7 +288,10 @@ pub(crate) unsafe fn sx_spi_exec(
         f.pending = true;
         return false;
     }
-    let (cols, rows) = f.spi.clone().unwrap_or_default();
+    let (cols, mut rows) = f.spi.clone().unwrap_or_default();
+    let processed = rows.len() as u64;
+    rows.truncate(usize::try_from(keep).unwrap_or(usize::MAX));
+    SPI_COPIED.with(|c| c.set(rows.len()));
     let names: Vec<CString> = cols
         .iter()
         .map(|c| CString::new(*c).unwrap_or_default())
@@ -309,7 +314,7 @@ pub(crate) unsafe fn sx_spi_exec(
     let result = RawSpiResult {
         nrows: rows.len() as u64,
         ncols: i32::try_from(cols.len()).unwrap_or(0),
-        processed: rows.len() as u64,
+        processed,
         names: name_ptrs.as_ptr(),
         values: values.as_ptr(),
         cxt: std::ptr::null_mut(),
@@ -328,12 +333,18 @@ pub(crate) unsafe fn sx_spi_exec(
 
 thread_local! {
     static SPI_FREED: Cell<usize> = const { Cell::new(0) };
+    static SPI_COPIED: Cell<usize> = const { Cell::new(0) };
     static STACK_TOO_DEEP: Cell<bool> = const { Cell::new(false) };
 }
 
 /// How many SPI results have been freed on this thread.
 pub(crate) fn spi_freed() -> usize {
     SPI_FREED.with(Cell::get)
+}
+
+/// How many rows the last SPI query copied into its result.
+pub(crate) fn spi_copied() -> usize {
+    SPI_COPIED.with(Cell::get)
 }
 
 pub(crate) fn set_stack_too_deep(deep: bool) {

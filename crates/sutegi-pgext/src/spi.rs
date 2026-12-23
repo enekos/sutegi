@@ -96,9 +96,9 @@ impl<'r> Row<'r> {
     }
 }
 
-fn exec(sql: &str, params: &[&dyn ToSql], limit: i64) -> Result<Rows> {
+fn exec(sql: &str, params: &[&dyn ToSql], limit: i64, keep: u64) -> Result<Rows> {
     let raw: Vec<_> = params.iter().map(|p| p.to_raw()).collect();
-    let res = with_current(|call| call.spi_exec(sql, &raw, limit))?;
+    let res = with_current(|call| call.spi_exec(sql, &raw, limit, keep))?;
     Ok(Rows {
         columns: res.columns,
         cells: res.cells,
@@ -114,7 +114,7 @@ fn exec(sql: &str, params: &[&dyn ToSql], limit: i64) -> Result<Rows> {
 /// The query's error (a PostgreSQL error — propagate it), or outside a SQL
 /// function call.
 pub fn query(sql: &str, params: &[&dyn ToSql]) -> Result<Rows> {
-    exec(sql, params, 0)
+    exec(sql, params, 0, u64::MAX)
 }
 
 /// Like [`query`], but stops executing after `limit` rows, like a `LIMIT`
@@ -132,16 +132,17 @@ pub fn query_limit(sql: &str, params: &[&dyn ToSql], limit: u32) -> Result<Rows>
             "query_limit needs a limit of at least 1",
         ));
     }
-    exec(sql, params, i64::from(limit))
+    exec(sql, params, i64::from(limit), u64::MAX)
 }
 
-/// Runs a statement and returns how many rows it processed.
+/// Runs a statement and returns how many rows it processed. Rows it returns
+/// are not copied into Rust.
 ///
 /// # Errors
 ///
 /// As [`query`].
 pub fn execute(sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
-    exec(sql, params, 0).map(|r| r.processed)
+    exec(sql, params, 0, 0).map(|r| r.processed)
 }
 
 /// Runs `sql` and returns the first column of the first row, `None` when
@@ -153,7 +154,7 @@ pub fn execute(sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
 ///
 /// As [`query`].
 pub fn query_scalar(sql: &str, params: &[&dyn ToSql]) -> Result<Option<String>> {
-    let rows = exec(sql, params, 0)?;
+    let rows = exec(sql, params, 0, 1)?;
     Ok(rows.first().and_then(|r| r.get(0)).map(str::to_owned))
 }
 
@@ -235,6 +236,22 @@ mod tests {
             });
         assert_eq!(out, Outcome::Value(Val::Text("7".into())));
         assert_eq!(crate::fake::spi_freed() - before, 4);
+    }
+
+    #[test]
+    fn only_the_rows_needed_are_copied() {
+        let out = FakeCall::new(vec![])
+            .with_spi(vec!["n"], vec![vec![Some("7")]; 5])
+            .invoke("q", 0, |call| {
+                assert_eq!(query("select n", &[])?.len(), 5);
+                assert_eq!(crate::fake::spi_copied(), 5);
+                assert_eq!(execute("select n", &[])?, 5);
+                assert_eq!(crate::fake::spi_copied(), 0);
+                assert_eq!(query_scalar("select n", &[])?.as_deref(), Some("7"));
+                assert_eq!(crate::fake::spi_copied(), 1);
+                ().into_return(call)
+            });
+        assert_eq!(out, Outcome::Value(Val::Null));
     }
 
     #[test]

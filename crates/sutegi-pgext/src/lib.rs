@@ -102,11 +102,19 @@ pub(crate) fn run<'a>(
     match outcome {
         Ok(Ok(())) => {}
         Ok(Err(e)) => e.report(call),
-        Err(payload) => Error::internal(format!(
-            "Rust panic in {name}: {}",
-            panic_message(&*payload)
-        ))
-        .report(call),
+        Err(payload) => {
+            Error::internal(format!(
+                "Rust panic in {name}: {}",
+                panic_message(&*payload)
+            ))
+            .report(call);
+            // A `panic_any` payload can panic in its own Drop. Unwinding out
+            // of the extern "C" wrapper would abort the backend, so catch that
+            // too, and leak the second payload rather than drop it here.
+            if let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                std::mem::forget(second);
+            }
+        }
     }
 }
 
@@ -266,6 +274,18 @@ mod tests {
         assert!(
             matches!(&out, Outcome::Error(s, m) if s == "XX000" && m.contains("kaboom") && m.contains("boom"))
         );
+    }
+
+    #[test]
+    fn a_payload_that_panics_when_dropped_is_contained() {
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                std::panic::panic_any(Bomb);
+            }
+        }
+        let out = FakeCall::new(vec![]).invoke("bomb", 0, |_| std::panic::panic_any(Bomb));
+        assert!(matches!(&out, Outcome::Error(s, _) if s == "XX000"));
     }
 
     #[test]

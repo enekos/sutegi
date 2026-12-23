@@ -383,13 +383,9 @@ impl<T> std::fmt::Debug for SetOf<T> {
     }
 }
 
-const INTERRUPT_CHECK_EVERY: usize = 1024;
-
+/// The C side checks for interrupts on every push.
 fn push_rows<T: ToSql>(call: Call<'_>, rows: impl Iterator<Item = T>) -> Result<()> {
-    for (i, row) in rows.enumerate() {
-        if i % INTERRUPT_CHECK_EVERY == INTERRUPT_CHECK_EVERY - 1 {
-            call.check_interrupts()?;
-        }
+    for row in rows {
         call.srf_push(&row.to_raw())?;
     }
     Ok(())

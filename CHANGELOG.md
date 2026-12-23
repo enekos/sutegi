@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Test the authentication, session and crypto guides against the 0.17 APIs.
   The cookie format and encryption algorithms are unchanged.
 
+### Fixed
+
+- pgext: a panic payload that panics again when dropped no longer aborts the backend, which reset every session. In a non-UTF8 database, SPI query text and results, log messages and errors are converted instead of passed as raw UTF-8, which stored corrupted text. Sets check for cancellation on every row, not every 1024. A multi-line or backslashed crate description no longer breaks the control file. New projects set `overflow-checks`, so integer overflow is an error rather than a wrapped value. `spi::execute` and `spi::query_scalar` copy no rows and one row.
+
 ## [0.17.0] - 2026-12-06
 
 A hardening release from a full audit of 0.16.0, plus OpenTelemetry tracing and template layouts. Several fixes change public APIs (marked **BREAKING** under Changed).

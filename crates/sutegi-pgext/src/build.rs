@@ -584,9 +584,11 @@ doctest = false
 [dependencies]
 {dep}
 
-# Panics must unwind: the runtime turns them into SQL errors.
+# Panics must unwind: the runtime turns them into SQL errors. Overflow checks
+# make `a + b` past the type's range an error, as in SQL, not a wrapped value.
 [profile.release]
 panic = "unwind"
+overflow-checks = true
 
 [workspace]
 "#;

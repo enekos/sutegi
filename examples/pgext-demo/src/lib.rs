@@ -128,6 +128,44 @@ fn boom() -> i32 {
     panic!("kaboom")
 }
 
+/// Panics with a payload that panics again when dropped.
+#[pg_function(volatile)]
+fn boom_twice() -> i32 {
+    struct Bomb;
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("dropped");
+        }
+    }
+    std::panic::panic_any(Bomb)
+}
+
+/// Counts to n, taking ms milliseconds per row.
+#[pg_function(volatile)]
+fn slow_count(n: i32, ms: i32) -> Result<SetOf<i32>> {
+    let pause = std::time::Duration::from_millis(u64::try_from(ms)?);
+    Ok(SetOf::new(
+        (1..=n).inspect(move |_| std::thread::sleep(pause)),
+    ))
+}
+
+/// Writes and reads non-ASCII text through SPI; true when it survives.
+#[pg_function(volatile)]
+fn spi_accents() -> Result<bool> {
+    spi::execute("INSERT INTO demo_log(msg) VALUES ('é')", &[])?;
+    let rows = spi::query(
+        "SELECT msg AS \"ñ\" FROM demo_log ORDER BY id DESC LIMIT 1",
+        &[],
+    )?;
+    Ok(rows.first().and_then(|r| r.get_by_name("ñ")) == Some("é"))
+}
+
+/// Raises an error whose message isn't ASCII.
+#[pg_function(volatile)]
+fn raise_accents() -> Result<()> {
+    Err(Error::raise("café 語!"))
+}
+
 /// Spins until cancelled, checking for interrupts.
 #[pg_function(volatile)]
 fn spin() -> Result<()> {
