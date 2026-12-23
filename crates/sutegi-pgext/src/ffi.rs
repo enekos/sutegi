@@ -175,6 +175,7 @@ unsafe extern "C" {
         nparams: i32,
         params: *const RawValue,
         limit: i64,
+        keep: u64,
         out: *mut *const RawSpiResult,
     ) -> bool;
     fn sx_spi_free(res: *const RawSpiResult);
@@ -307,8 +308,15 @@ impl<'a> Call<'a> {
         unsafe { sx_stack_too_deep() }
     }
 
-    /// Runs `sql` through SPI and copies the whole result into Rust.
-    pub(crate) fn spi_exec(self, sql: &str, params: &[RawValue], limit: i64) -> Result<SpiResult> {
+    /// Runs `sql` through SPI, stopping after `limit` rows (0: never), and
+    /// copies the first `keep` rows of the result into Rust.
+    pub(crate) fn spi_exec(
+        self,
+        sql: &str,
+        params: &[RawValue],
+        limit: i64,
+        keep: u64,
+    ) -> Result<SpiResult> {
         let nparams = i32::try_from(params.len())
             .map_err(|_| Error::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "too many SPI parameters"))?;
         let mut out: *const RawSpiResult = std::ptr::null();
@@ -322,6 +330,7 @@ impl<'a> Call<'a> {
                 nparams,
                 params.as_ptr(),
                 limit,
+                keep,
                 &mut out,
             )
         })?;

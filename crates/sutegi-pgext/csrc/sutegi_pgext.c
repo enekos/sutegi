@@ -13,6 +13,7 @@
 #include "postgres.h"
 
 #include "access/htup_details.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "executor/spi.h"
@@ -125,6 +126,66 @@ sx_require_utf8(void)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("sutegi-pgext text values need a UTF8 database, not %s",
 						GetDatabaseEncodingName())));
+}
+
+/* Whether Rust's UTF-8 needs converting to be the server's text. */
+static bool
+sx_needs_conversion(void)
+{
+	int			enc = GetDatabaseEncoding();
+
+	return enc != PG_UTF8 && enc != PG_SQL_ASCII;
+}
+
+/*
+ * A palloc'd, NUL-terminated copy of a UTF-8 message in the server encoding.
+ * A character the encoding lacks becomes '?': failing here would replace the
+ * error being reported.
+ */
+static char *
+sx_message(const char *s, size_t len)
+{
+	int			enc = GetDatabaseEncoding();
+	Oid			proc;
+	unsigned char *src;
+	unsigned char *dest;
+	size_t		destlen;
+	size_t		from = 0;
+	size_t		to = 0;
+
+	if (!sx_needs_conversion())
+		return pnstrdup(s, len);
+	if (len > (MaxAllocSize - 1) / MAX_CONVERSION_GROWTH)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("sutegi-pgext: message of %zu bytes is too large", len)));
+	proc = FindDefaultConversionProc(PG_UTF8, enc);
+	src = (unsigned char *) pnstrdup(s, len);
+	destlen = len * MAX_CONVERSION_GROWTH + 1;
+	dest = palloc(destlen);
+	while (from < len)
+	{
+		if (OidIsValid(proc))
+		{
+			from += pg_do_encoding_conversion_buf(proc, PG_UTF8, enc,
+												  src + from, (int) (len - from),
+												  dest + to, (int) (destlen - to), true);
+			to += strlen((char *) dest + to);
+		}
+		else if (src[from] < 0x80)
+		{
+			dest[to++] = src[from++];
+			continue;
+		}
+		if (from < len)
+		{
+			dest[to++] = '?';
+			from += pg_encoding_mblen(PG_UTF8, (char *) src + from);
+		}
+	}
+	dest[to] = '\0';
+	pfree(src);
+	return (char *) dest;
 }
 
 static void
@@ -396,6 +457,8 @@ sx_srf_push(sx_call *call, const sx_value *value)
 		bool		isnull = value->isnull != 0;
 		MemoryContext old;
 
+		/* Per row, not every N rows: one row may take seconds to produce. */
+		CHECK_FOR_INTERRUPTS();
 		if (!call->srf || value->kind != call->srf_type)
 			ereport(ERROR,
 					(errcode(ERRCODE_INTERNAL_ERROR),
@@ -433,9 +496,9 @@ sx_set_error(sx_call *call, const char *sqlstate,
 	SX_GUARD(call, ok, {
 		memcpy(call->sqlstate, sx_valid_sqlstate(sqlstate) ? sqlstate : "XX000", 5);
 		call->sqlstate[5] = '\0';
-		call->message = pnstrdup(message, message_len);
-		call->detail = detail ? pnstrdup(detail, detail_len) : NULL;
-		call->hint = hint ? pnstrdup(hint, hint_len) : NULL;
+		call->message = sx_message(message, message_len);
+		call->detail = detail ? sx_message(detail, detail_len) : NULL;
+		call->hint = hint ? sx_message(hint, hint_len) : NULL;
 		call->has_error = true;
 	});
 	(void) ok;
@@ -446,7 +509,6 @@ sx_log(sx_call *call, int32 level, const char *message, size_t len)
 {
 	volatile bool ok = true;
 	int			elevel;
-	int			n = len > INT_MAX ? INT_MAX : (int) len;
 
 	if (sx_poisoned(call))
 		return false;
@@ -470,7 +532,10 @@ sx_log(sx_call *call, int32 level, const char *message, size_t len)
 			break;
 	}
 	SX_GUARD(call, ok, {
-		ereport(elevel, (errmsg_internal("%.*s", n, message)));
+		char	   *text = sx_message(message, len);
+
+		ereport(elevel, (errmsg_internal("%s", text)));
+		pfree(text);
 	});
 	return ok;
 }
@@ -499,7 +564,7 @@ sx_read_only(FunctionCallInfo fcinfo)
 bool
 sx_spi_exec(sx_call *call, const char *sql, size_t sql_len,
 			int32 nparams, const sx_value *params, int64 limit,
-			sx_spi_result **out)
+			uint64 keep, sx_spi_result **out)
 {
 	volatile bool ok = true;
 	MemoryContext caller = CurrentMemoryContext;
@@ -534,6 +599,8 @@ sx_spi_exec(sx_call *call, const char *sql, size_t sql_len,
 		cxt = AllocSetContextCreate(caller, "sutegi-pgext SPI result", ALLOCSET_DEFAULT_SIZES);
 		MemoryContextSwitchTo(cxt);
 		query = pnstrdup(sql, sql_len);
+		if (sx_needs_conversion())
+			query = pg_any_to_server(query, (int) strlen(query), PG_UTF8);
 		if (nparams > 0)
 		{
 			types = palloc(sizeof(Oid) * nparams);
@@ -569,11 +636,17 @@ sx_spi_exec(sx_call *call, const char *sql, size_t sql_len,
 		{
 			TupleDesc	desc = SPI_tuptable->tupdesc;
 
-			res->nrows = SPI_tuptable->numvals;
+			res->nrows = Min((uint64) SPI_tuptable->numvals, keep);
 			res->ncols = desc->natts;
 			res->names = MemoryContextAllocZero(cxt, mul_size(sizeof(char *), desc->natts));
 			for (int c = 0; c < desc->natts; c++)
-				res->names[c] = MemoryContextStrdup(cxt, NameStr(TupleDescAttr(desc, c)->attname));
+			{
+				char	   *name = NameStr(TupleDescAttr(desc, c)->attname);
+
+				if (sx_needs_conversion())
+					name = pg_server_to_any(name, (int) strlen(name), PG_UTF8);
+				res->names[c] = MemoryContextStrdup(cxt, name);
+			}
 			res->values = MemoryContextAllocHuge(cxt,
 												 mul_size(mul_size(res->nrows, desc->natts),
 														  sizeof(sx_value)));
@@ -592,8 +665,14 @@ sx_spi_exec(sx_call *call, const char *sql, size_t sql_len,
 						v->isnull = 1;
 					else
 					{
-						v->len = strlen(text);
-						v->ptr = MemoryContextStrdup(cxt, text);
+						char	   *utf8 = text;
+
+						if (sx_needs_conversion())
+							utf8 = pg_server_to_any(text, (int) strlen(text), PG_UTF8);
+						v->len = strlen(utf8);
+						v->ptr = MemoryContextStrdup(cxt, utf8);
+						if (utf8 != text)
+							pfree(utf8);
 						pfree(text);
 					}
 				}

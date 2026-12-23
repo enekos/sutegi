@@ -76,6 +76,11 @@ BEGIN
     GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT;
     ASSERT msg LIKE 'Rust panic in boom: kaboom%', 'panic: ' || msg;
   END;
+  BEGIN
+    PERFORM boom_twice();
+    RAISE 'boom_twice did not fail';
+  EXCEPTION WHEN internal_error THEN NULL;
+  END;
   ASSERT hello('again') = 'Hello, again!', 'alive after panic';
 END $$;
 
@@ -116,6 +121,13 @@ BEGIN
   RAISE 'forever was not cancelled';
 EXCEPTION WHEN query_canceled THEN NULL;
 END $$;
+-- few rows, each slow: cancelled between rows
+DO $$
+BEGIN
+  PERFORM count(*) FROM slow_count(100, 10);
+  RAISE 'slow_count was not cancelled';
+EXCEPTION WHEN query_canceled THEN NULL;
+END $$;
 RESET statement_timeout;
 
 DO $$
@@ -142,6 +154,15 @@ BEGIN
   before := (SELECT count(*) FROM demo_log);
   PERFORM insert_many(5);
   ASSERT (SELECT count(*) FROM demo_log) = before + 5, 'insert_many wrote every row';
+
+  -- non-ASCII text through SPI and in errors
+  ASSERT spi_accents(), 'SPI accents';
+  BEGIN
+    PERFORM raise_accents();
+    RAISE 'raise_accents did not fail';
+  EXCEPTION WHEN raise_exception THEN
+    ASSERT SQLERRM = 'café 語!', 'error text: ' || SQLERRM;
+  END;
 
   -- deep Rust recursion stops at max_stack_depth instead of SIGSEGV
   ASSERT deep(100) = 100, 'shallow recursion';

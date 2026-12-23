@@ -46,7 +46,8 @@ typedef void (*sx_rustfn) (sx_call *call);
 /*
  * A copied SPI result. It lives in its own memory context (cxt), which
  * sx_spi_free deletes once Rust has copied it, so a loop of queries doesn't
- * grow the calling function's memory.
+ * grow the calling function's memory. nrows counts the rows copied, at most
+ * the `keep` passed to sx_spi_exec; processed counts all of them.
  */
 typedef struct sx_spi_result
 {
@@ -76,6 +77,7 @@ extern bool sx_log(sx_call *call, int32 level, const char *message, size_t len);
 extern bool sx_check_interrupts(sx_call *call);
 extern bool sx_spi_exec(sx_call *call, const char *sql, size_t sql_len,
 						int32 nparams, const sx_value *params, int64 limit,
+						uint64 keep,
 						sx_spi_result **out);
 extern void sx_spi_free(sx_spi_result *res);
 extern bool sx_stack_too_deep(void);

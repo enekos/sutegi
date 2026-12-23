@@ -163,7 +163,9 @@ COMMIT;
 - **Borrowed arguments are free.** `&str` and `&[u8]` point into the detoasted
   datum and live until the function returns. Text must be valid UTF-8, so the
   database must be `UTF8` (or `SQL_ASCII`). In any other encoding a function
-  taking or returning text raises `feature_not_supported`.
+  taking or returning text raises `feature_not_supported`. SPI query text and
+  results, log messages and errors are converted, with `?` in a message for a
+  character the encoding lacks.
 - **Options**: `immutable` / `stable` / `volatile` (default), `parallel_safe` /
   `parallel_restricted` / `parallel_unsafe`, `leakproof`,
   `security_definer`, `name = "sql_name"`, `cost = N`, `rows = N` (sets only).
@@ -174,7 +176,7 @@ COMMIT;
   schema they control. Schema-qualify everything such a function queries.
 - **Sets stream.** `SetOf::new(iter)` pulls rows one at a time into
   PostgreSQL's tuplestore, which spills to disk past `work_mem`, and checks
-  for cancellation every 1024 rows. A huge or endless set never sits in Rust
+  for cancellation on every row. A huge or endless set never sits in Rust
   memory. `collect()` and `SetOf::from(vec)` build the rows first; use them
   when rows borrow from the arguments.
 - **Text can't contain NUL.** Returning a string with `\0` raises
@@ -205,12 +207,18 @@ of them:
   session and replays WAL. So sutegi-pgext installs a global allocator that
   raises `FATAL: out of memory` instead. Only that session ends, through the
   normal exit path. An extension can't define its own
-  `#[global_allocator]`.
+  `#[global_allocator]`. The allocator can't tell a fallible request from any
+  other, so a failed `Vec::try_reserve` ends the session too: check sizes
+  before allocating.
 - **Stack overflow.** Deep recursion in pure Rust overflows the stack
   (`SIGSEGV`, a crash) before PostgreSQL ever checks it. Call
   `sutegi_pgext::check_stack_depth()?` at the top of a recursive function:
   it fails with `stack depth limit exceeded` (`54001`) once
   `max_stack_depth` is reached.
+
+Integer overflow panics only with `overflow-checks = true` in the release
+profile; without it `a + b` wraps silently. `sutegi pgext new` sets it. Add it
+to projects created before that.
 
 A panic needs `panic = "unwind"` to become an `ERROR`. A crate built with
 `panic = "abort"` fails to compile against sutegi-pgext.
@@ -223,7 +231,8 @@ A panic needs `panic = "unwind"` to become an `ERROR`. A crate built with
   Rust values. Queries run read-only when the calling function is `IMMUTABLE`
   or `STABLE`. A query may call back into the same extension.
 - `query_scalar` runs the statement to completion and returns the first
-  value. `query_limit(sql, params, n)` stops after `n` rows, like `LIMIT`,
+  value. It copies only that row into Rust, and `execute` copies none.
+  `query_limit(sql, params, n)` stops after `n` rows, like `LIMIT`,
   and that includes `INSERT … RETURNING`, which then writes at most `n` rows.
 - Each query's copy of its result is freed as soon as Rust has read it, so a
   loop of a million queries runs in constant memory.
