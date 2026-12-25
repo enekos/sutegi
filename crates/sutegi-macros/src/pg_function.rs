@@ -121,7 +121,7 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
     if let Some(a) = &sig.asyncness {
         return Err(syn::Error::new_spanned(a, "a pg_function can't be async"));
     }
-    if let Some(u) = &sig.unsafety {
+    if let syn::Safety::Unsafe(u) = &sig.safety {
         return Err(syn::Error::new_spanned(u, "a pg_function can't be unsafe"));
     }
     if let Some(v) = &sig.variadic {
