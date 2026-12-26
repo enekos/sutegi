@@ -22,7 +22,7 @@ Three design goals, held simultaneously:
 [overview](docs/index.md), the [Todo tutorial](docs/TUTORIAL.md), 54 reference topics
 and 15 deep dives. The same Markdown is [browsable on GitHub](docs/README.md).
 
-Requires **Rust 1.100** or newer (edition 2024). Inside this repo, `rustup`
+Requires **Rust 1.101** or newer (edition 2024). Inside this repo, `rustup`
 picks the pinned toolchain from `rust-toolchain.toml` automatically.
 
 ```bash
