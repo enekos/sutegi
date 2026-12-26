@@ -16,7 +16,7 @@ fn greet(name: &str) -> String {
 The Sutegi CLI generates the extension's SQL and control files and links the
 module against PostgreSQL's build system. Install the CLI with
 `cargo install sutegi-cli --version 0.17.0 --locked`. Building an extension
-requires Rust 1.100 or newer, PostgreSQL 14 or newer with server development
+requires Rust 1.101 or newer, PostgreSQL 14 or newer with server development
 files, a C compiler, and Make.
 
 This crate is experimental. Test an extension in a disposable database before

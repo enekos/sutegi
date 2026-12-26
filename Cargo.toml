@@ -55,7 +55,7 @@ exclude = ["benches", "fuzz", "differential"]
 [workspace.package]
 version = "0.17.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 license = "MIT"
 repository = "https://github.com/enekos/sutegi"
 authors = ["Eneko Sarasola"]

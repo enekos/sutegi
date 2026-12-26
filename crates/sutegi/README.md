@@ -7,7 +7,7 @@ through guarded discovery endpoints.
 
 ## Quickstart
 
-With Rust 1.100 or newer, add Sutegi to a binary crate.
+With Rust 1.101 or newer, add Sutegi to a binary crate.
 
 ```toml
 [dependencies]

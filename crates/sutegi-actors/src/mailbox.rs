@@ -137,7 +137,7 @@ impl<M> Mailbox<M> {
     pub(crate) fn take(&self, batch: &mut VecDeque<M>, signals: &mut VecDeque<Signal>, max: usize) {
         let mut q = self.lock();
         if self.has_signals.swap(false, Ordering::AcqRel) {
-            signals.extend(q.signals.drain(..));
+            signals.append(&mut q.signals);
         }
         if q.msgs.len() <= max && batch.is_empty() {
             std::mem::swap(&mut q.msgs, batch);
@@ -150,7 +150,7 @@ impl<M> Mailbox<M> {
     /// Move queued signals out, if any arrived since the last look.
     pub(crate) fn take_signals(&self, signals: &mut VecDeque<Signal>) {
         if self.has_signals.swap(false, Ordering::AcqRel) {
-            signals.extend(self.lock().signals.drain(..));
+            signals.append(&mut self.lock().signals);
         }
     }
 
