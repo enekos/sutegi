@@ -42,7 +42,7 @@ jobs:
         if: github.event_name != 'pull_request'
       # Jekyll 4 from docs/Gemfile.lock, not jekyll-build-pages (Jekyll 3): the
       # pages opt out of Liquid so sutegi template syntax renders as written.
-      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
+      - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b # v1
         with:
           ruby-version: "4.0"
           bundler-cache: true
@@ -52,7 +52,7 @@ jobs:
         env:
           JEKYLL_ENV: production
         run: bundle exec jekyll build --destination ../_site
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
 
   deploy:
     if: github.event_name != 'pull_request'
